@@ -19,6 +19,8 @@ const out = process.argv[3] || '/tmp/shot.png';
 const waitMs = parseInt(process.argv[4] || '6000', 10);
 const W = parseInt(process.argv[5] || '1600', 10);
 const H = parseInt(process.argv[6] || '900', 10);
+// 可选第 7 参数：webgpu=1 时给 Chrome 打开 WebGPU(SwiftShader) 支持，用于案例 07
+const USE_WEBGPU = process.argv[7] === '1';
 const PORT = 9222 + Math.floor(Math.random() * 600);
 
 const url = target.startsWith('http') ? target : 'file://' + path.resolve(target);
@@ -28,6 +30,7 @@ const chrome = spawn(CHROME, [
   '--headless=new', '--remote-debugging-port=' + PORT, '--user-data-dir=' + profile,
   '--no-first-run', '--no-default-browser-check', '--disable-gpu-sandbox',
   '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader',
+  ...(USE_WEBGPU ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader'] : []),
   '--hide-scrollbars', '--force-device-scale-factor=1',
   '--window-size=' + W + ',' + H, '--allow-file-access-from-files', '--autoplay-policy=no-user-gesture-required',
   url
@@ -111,6 +114,7 @@ const INJECT = `
       }
       return JSON.stringify({
         title: document.title,
+        webgpu: !!navigator.gpu,
         canvasCount: cs.length,
         canvas: c ? (c.width + 'x' + c.height) : 'none',
         nonBlack, err,
