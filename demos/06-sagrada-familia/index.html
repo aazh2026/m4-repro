@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>06 · Sagrada Família · WebGL2</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#0b0d14;overflow:hidden;font-family:ui-monospace,Menlo,Consolas,monospace}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;left:12px;bottom:10px;color:#d9f3ee;font-size:12px;letter-spacing:.06em;
+       text-shadow:0 1px 3px #000a;opacity:.85;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">案例06 · WebGL2 · 载入中…</div>
+<script>
+"use strict";
+// ------------------------------------------------------------------
+// 06 · Sagrada Família — 逆光 + 彩色玻璃窗
+// 原生 WebGL2，无任何外部依赖；几何全部程序化生成。
+// 路线：实例化网格（单 buffer） + 解析着色（塔体/街区/广场）
+//       + 全屏天空/云/光晕/星芒 pass（合成在最终帧上）
+// ------------------------------------------------------------------
+const canvas = document.getElementById('gl');
+const hud = document.getElementById('hud');
+const gl = canvas.getContext('webgl2', {antialias:false, alpha:false, powerPreference:'high-performance'});
+if(!gl){ hud.textContent = '案例06 · 需要 WebGL2'; throw new Error('no webgl2'); }
+
+// ---------- 简易数学 ----------
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd = mulberry32(20261207);
+const TAU = Math.PI*2;
+function norm3(v){const l=Math.hypot(v[0],v[1],v[2])||1;return [v[0]/l,v[1]/l,v[2]/l]}
+function cross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
+
+// ---------- 几何构建 ----------
+// 顶点格式: pos(3) normal(3) color(3) emissive(1)  = 10 floats
+const FPV = 10;
+function Mesh(){
+  this.data = [];   // flat float list
+  this.count = 0;
+}
+Mesh.prototype.tri = function(a,b,c,n,col,em){
+  if(!n){ // 计算面法线
+    const u=[b[0]-a[0],b[1]-a[1],b[2]-a[2]], v=[c[0]-a[0],c[1]-a[1],c[2]-a[2]];
+    n = norm3(cross(u,v));
+  }
+  const push = (p)=>{ this.data.push(p[0],p[1],p[2],n[0],n[1],n[2],col[0],col[1],col[2],em); };
+  push(a);push(b);push(c);
+  this.count += 3;
+};
+Mesh.prototype.quad = function(a,b,c,d,col,em){
+  // a,b,c,d 逆时针
+  this.tri(a,b,c,null,col,em);
+  this.tri(a,c,d,null,col,em);
+};
+
+// 实体四棱锥台：底面矩形 (cx,cz, w,d) y0 -> y1，顶部矩形缩放 s
+Mesh.prototype.taper = function(cx,cz,w,d,y0,y1,sx,sz,col,em){
+  const b=[[cx-w/2,y0,cz-d/2],[cx+w/2,y0,cz-d/2],[cx+w/2,y0,cz+d/2],[cx-w/2,y0,cz+d/2]];
+  const t=[[cx-w* sx/2,y1,cz-d* sz/2],[cx+w* sx/2,y1,cz-d* sz/2],[cx+w* sx/2,y1,cz+d* sz/2],[cx-w* sx/2,y1,cz+d* sz/2]];
+  for(let i=0;i<4;i++){
+    const j=(i+1)%4;
+    this.quad(b[j],b[i],t[i],t[j],col,em);
+  }
+  // 顶盖
+  this.quad(t[0],t[3],t[2],t[1],col,em);
+};
+
+// 多边形棱柱（n 边），支持收分
+Mesh.prototype.prism = function(cx,cz,r0,r1,y0,y1,n,col,em,rot){
+  rot = rot||0;
+  const b=[],t=[];
+  for(let i=0;i<n;i++){
+    const a = rot + i/n*TAU;
+    b.push([cx+Math.cos(a)*r0, y0, cz+Math.sin(a)*r0]);
+    t.push([cx+Math.cos(a)*r1, y1, cz+Math.sin(a)*r1]);
+  }
+  for(let i=0;i<n;i++){
+    const j=(i+1)%n;
+    this.quad(b[j],b[i],t[i],t[j],col,em);
+  }
+  // 顶盖（扇形）
+  const top=[cx,y1,cz];
+  for(let i=0;i<n;i++){ const j=(i+1)%n; this.tri(top,t[j],t[i],null,col,em); }
+};
+
+// 锥尖
+Mesh.prototype.cone = function(cx,cz,r,y0,y1,n,col,em,rot){
+  const tip=[cx,y1,cz];
+  const b=[];
+  for(let i=0;i<n;i++){ const a=(rot||0)+i/n*TAU; b.push([cx+Math.cos(a)*r,y0,cz+Math.sin(a)*r]); }
+  for(let i=0;i<n;i++){ const j=(i+1)%n; this.tri(b[j],b[i],tip,null,col,em); }
+};
+
+// 盒子
+Mesh.prototype.box = function(cx,cy,cz,w,h,d,col,em){
+  const x0=cx-w/2,x1=cx+w/2,y0=cy-h/2,y1=cy+h/2,z0=cz-d/2,z1=cz+d/2;
+  const P=(x,y,z)=>[x,y,z];
+  this.quad(P(x0,y0,z1),P(x1,y0,z1),P(x1,y1,z1),P(x0,y1,z1),col,em); // +z
+  this.quad(P(x1,y0,z0),P(x0,y0,z0),P(x0,y1,z0),P(x1,y1,z0),col,em); // -z
+  this.quad(P(x1,y0,z1),P(x1,y0,z0),P(x1,y1,z0),P(x1,y1,z1),col,em); // +x
+  this.quad(P(x0,y0,z0),P(x0,y0,z1),P(x0,y1,z1),P(x0,y1,z0),col,em); // -x
+  this.quad(P(x0,y1,z1),P(x1,y1,z1),P(x1,y1,z0),P(x0,y1,z0),col,em); // +y
+  this.quad(P(x0,y0,z0),P(x1,y0,z0),P(x1,y0,z1),P(x0,y0,z1),col,em); // -y
+};
+
+const m = new Mesh();
+let parts = 0;
+
+// ===== 颜色 =====
+const STONE   = [0.80,0.70,0.56];   // 砂岩
+const STONE_D = [0.62,0.53,0.42];
+const STONE_L = [0.93,0.84,0.70];
+const GLASS_T = [0.10,0.95,0.80];   // 青绿
+const GLASS_B = [0.12,0.50,1.00];   // 蓝
+const GLASS_G = [0.35,1.00,0.45];   // 绿
+const GLASS_A = [1.00,0.62,0.20];   // 少量琥珀（冷色为主）
+const PLAZA   = [0.60,0.55,0.50];
+
+function mix3(a,b,t){return [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t]}
+
+// ===== 圣家堂主体 =====
+// 坐标：教堂中心在 x=0, z=0；正面朝 +z（朝向镜头/广场），太阳在 -z 方向（背后）
+const HX = 0, HZ = 0;
+
+// --- 尖塔生成器 ---
+function tower(cx,cz,r,height,levels,opts){
+  opts = opts||{};
+  const rot = opts.rot||0;
+  // 塔身：分节收分 + 镂空（用凹槽条带 + 细长窗缝发光）
+  let y = 0, rr = r;
+  const segH = height/levels;
+  for(let i=0;i<levels;i++){
+    const t0 = i/levels, t1=(i+1)/levels;
+    const r1 = r * (1 - 0.42*t1);          // 收分
+    const r0 = rr;
+    // 每节：8 边棱柱
+    m.prism(cx,cz,r0,r1,y,y+segH*0.86,8,STONE,0,rot+ (i%2)*TAU/16);
+    // 节间细腰线（略外凸，产生 rim 轮廓）
+    m.prism(cx,cz,r1*1.06,r1*1.06,y+segH*0.86,y+segH,8,STONE_L,0,rot+(i%2)*TAU/16);
+    // 镂空：每面一条发光细窗
+    for(let k=0;k<8;k++){
+      const a = rot + (i%2)*TAU/16 + (k+0.5)/8*TAU;
+      const nx=Math.cos(a), nz=Math.sin(a);
+      const rm = (r0+r1)/2*0.985;
+      const w = r0*0.20, hh = segH*0.55;
+      const tx=-nz, tz=nx;
+      const px=cx+nx*rm, pz=cz+nz*rm;
+      const ym = y+segH*0.45;
+      const c = (k%3===0)?GLASS_B:(k%3===1)?GLASS_T:GLASS_G;
+      const a0=[px-tx*w,ym-hh/2,pz-tz*w],a1=[px+tx*w,ym-hh/2,pz+tz*w];
+      const a2=[px+tx*w,ym+hh/2,pz+tz*w],a3=[px-tx*w,ym+hh/2,pz-tz*w];
+      // 朝外
+      m.quad(a1,a0,a3,a2,c,1.0);
+    }
+    y += segH; rr = r1;
+  }
+  // 顶部：镂空灯笼（细柱）+ 锥尖 + 十字架
+  const topR = rr;
+  // 灯笼：6 根细柱
+  const lh = segH*0.9;
+  for(let k=0;k<6;k++){
+    const a = k/6*TAU+rot;
+    m.prism(cx+Math.cos(a)*topR*0.8, cz+Math.sin(a)*topR*0.8, topR*0.16, topR*0.16, y, y+lh, 4, STONE_L, 0, a);
+  }
+  // 灯笼内发光芯
+  m.prism(cx,cz,topR*0.45,topR*0.45,y,y+lh*0.9,6,GLASS_T,0.9,rot);
+  y += lh;
+  m.prism(cx,cz,topR*1.0,topR*0.75,y,y+segH*0.25,8,STONE,0,rot);
+  y += segH*0.25;
+  m.cone(cx,cz,topR*0.75,y,y+segH*1.5,8,STONE_D,0,rot);
+  y += segH*1.5;
+  // 十字架（细长，逆光下清晰）
+  m.box(cx,y+segH*0.25,cz,topR*0.16,segH*0.5,topR*0.16,[1.0,0.86,0.55],0.35);
+  m.box(cx,y+segH*0.42,cz,topR*0.62,segH*0.11,topR*0.16,[1.0,0.86,0.55],0.35);
+  parts++;
+  return y+segH*0.6;
+}
+
+// 18 座塔布局（简化但保留真实分布）：
+// 正面（+z，诞生立面）4 座使徒塔；背面（-z，受难立面）4 座；
+// 侧面（+x/-x）各 4 座；中央 4 座福音书作者 + 耶稣塔（最高）+ 圣母塔
+const TOWERS = [];
+// 诞生立面 4 座
+for(let i=0;i<4;i++){ TOWERS.push({x:-16+i*10.6, z:22, r:3.6, h:96+ (i===1||i===2?14:0), lv:9}); }
+// 受难立面 4 座
+for(let i=0;i<4;i++){ TOWERS.push({x:-16+i*10.6, z:-22, r:3.6, h:98+ (i===1||i===2?14:0), lv:9}); }
+// 侧面各 2 座（荣耀立面方向简化）
+for(let i=0;i<2;i++){ TOWERS.push({x:26, z:-9+i*18, r:3.4, h:100, lv:9}); }
+for(let i=0;i<2;i++){ TOWERS.push({x:-26, z:-9+i*18, r:3.4, h:100, lv:9}); }
+// 中央 4 座福音塔
+for(let i=0;i<4;i++){ const a=i/4*TAU+TAU/8; TOWERS.push({x:Math.cos(a)*11, z:Math.sin(a)*11-2, r:4.4, h:126, lv:10}); }
+// 耶稣塔（最高）
+TOWERS.push({x:0,z:-2,r:6.2,h:168,lv:11});
+// 圣母塔
+TOWERS.push({x:0,z:-14,r:4.6,h:138,lv:10});
+
+for(const t of TOWERS){ tower(t.x,t.z,t.r,t.h,t.lv,{rot:rnd()*0.5}); }
+
+// --- 中殿 / 侧殿 主体 ---
+// 中殿
+m.taper(HX,HZ,44,34,0,54,0.80,0.86,STONE,0);
+// 屋顶（略拱）
+m.taper(HX,HZ,44*0.80,34*0.86,54,62,0.60,0.70,STONE_D,0);
+// 立面实墙（正面/背面），承载玫瑰窗与尖拱窗
+m.box(0,27,17.0,44,54,0.6,STONE,0);
+m.box(0,27,-17.0,44,54,0.6,STONE,0);
+// 两侧翼廊
+m.taper(HX-30,HZ,12,40,0,34,0.86,0.9,STONE_D,0);
+m.taper(HX+30,HZ,12,40,0,34,0.86,0.9,STONE_D,0);
+// 立面三角山墙（正背面）
+function gable(z,dir,col){
+  const w=26,h0=54,h1=84;
+  const a=[[-w/2,h0,z],[w/2,h0,z],[0,h1,z]];
+  const b=[[-w/2,h0,z-dir*0.1],[w/2,h0,z-dir*0.1],[0,h1,z-dir*0.1]];
+  if(dir>0){ m.tri(a[0],a[1],a[2],null,col,0); m.tri(b[1],b[0],b[2],null,col,0); }
+  else { m.tri(a[1],a[0],a[2],null,col,0); m.tri(b[0],b[1],b[2],null,col,0); }
+}
+gable(17.2, 1, STONE);
+gable(-17.2,-1, STONE);
+
+// --- 玫瑰花窗（正面 + 背面）---
+function rose(cx,cy,cz,dir,R){
+  // 圆窗：外圈石环 + 内部放射花瓣（发光）
+  const n=16;
+  for(let ring=0;ring<3;ring++){
+    const r0=R*(1-ring*0.30), r1=R*(1-(ring+1)*0.30);
+    for(let i=0;i<n;i++){
+      const a0=i/n*TAU+ring*0.2, a1=(i+1)/n*TAU+ring*0.2;
+      const am=(a0+a1)/2;
+      const col = ring===0 ? (i%2?GLASS_B:GLASS_T)
+                : ring===1 ? (i%3===0?GLASS_G:(i%3===1?GLASS_T:GLASS_B))
+                : (i%2?GLASS_T:GLASS_A);
+      const em = 1.15 + ring*0.1;
+      const p0=[cx+Math.cos(a0)*r0, cy+Math.sin(a0)*r0, cz];
+      const p1=[cx+Math.cos(a1)*r0, cy+Math.sin(a1)*r0, cz];
+      const p2=[cx+Math.cos(a1)*r1, cy+Math.sin(a1)*r1, cz];
+      const p3=[cx+Math.cos(a0)*r1, cy+Math.sin(a0)*r1, cz];
+      if(dir>0) m.quad(p1,p0,p3,p2,col,em); else m.quad(p0,p1,p2,p3,col,em);
+      // 石棂（花瓣间细条，略微外凸遮光）
+      const sx=cx+Math.cos(a0)*(r0+r1)/2, sy=cy+Math.sin(a0)*(r0+r1)/2;
+      m.box(sx,sy,cz+dir*0.05,(r0-r1)*0.10+0.12,(r0-r1)*1.05,0.25,STONE_L,0);
+    }
+  }
+  // 中心圆
+  const cz2=cz+dir*0.03;
+  for(let i=0;i<n;i++){
+    const a0=i/n*TAU,a1=(i+1)/n*TAU,r1=R*0.10;
+    const p0=[cx+Math.cos(a0)*r1,cy+Math.sin(a0)*r1,cz2],p1=[cx+Math.cos(a1)*r1,cy+Math.sin(a1)*r1,cz2],c=[cx,cy,cz2];
+    if(dir>0) m.tri(c,p1,p0,null,GLASS_A,1.6); else m.tri(c,p0,p1,null,GLASS_A,1.6);
+  }
+  // 中心小石花
+  m.box(cx,cy,cz+dir*0.08,R*0.06,R*0.06,0.3,STONE_L,0);
+}
+rose(0, 40, 17.35, 1, 9.5);
+rose(0, 40, -17.35,-1, 9.5);
+
+// --- 尖拱窗（发光，蓝绿为主）---
+function lancet(cx,cy,cz,dir,w,h,col){
+  // 矩形 + 尖顶
+  const x0=cx-w/2,x1=cx+w/2,y0=cy-h/2,y1=cy+h/2;
+  const z=cz;
+  const tip=[cx, y1+w*0.75, z];
+  const a=[x0,y0,z],b=[x1,y0,z],c=[x1,y1,z],d=[x0,y1,z];
+  const emit=(p,q,r)=>{ if(dir>0) m.tri(p,r,q,null,col,1.25); else m.tri(p,q,r,null,col,1.25); };
+  if(dir>0){ m.quad(b,a,d,c,col,1.25); } else { m.quad(a,b,c,d,col,1.25); }
+  emit(b,c,tip); emit(d,tip,c);
+  // 窗框石
+  m.box(cx,y0-0.3,z+dir*0.12,w+0.6,0.5,0.5,STONE_L,0);
+}
+function colOf(i){ const k=i%6; return k<2?GLASS_T:(k<4?GLASS_B:GLASS_G); }
+// 正面：3 个尖拱门廊 + 两侧各 3 扇尖拱窗 + 上排
+for(let i=-3;i<=3;i++){
+  if(i===0) continue;
+  const x=i*6.4;
+  const h = 16 - Math.abs(i)*1.2;
+  lancet(x, 22, 17.35, 1, 3.4, h, colOf(i+3));
+  lancet(x, 34, 17.35, 1, 2.6, 9, colOf(i+5));
+}
+// 背面
+for(let i=-3;i<=3;i++){
+  if(i===0) continue;
+  const x=i*6.4;
+  lancet(x, 22, -17.35,-1, 3.4, 16-Math.abs(i)*1.2, colOf(i+1));
+  lancet(x, 34, -17.35,-1, 2.6, 9, colOf(i+2));
+}
+// 侧面长排尖拱窗（+x 与 -x 立面）—— 这是逆光下最亮的一排
+for(let side=-1;side<=1;side+=2){
+  const x = side*30.0 + side*5.2;
+  const xe = side*36.5;
+  for(let i=0;i<9;i++){
+    const z = -17 + i*4.25;
+    const a=[[xe,10,z-1.2],[xe,10,z+1.2],[xe,27,z+1.2],[xe,27,z-1.2]];
+    const tip=[xe,31.5,z];
+    const c = colOf(i+ (side>0?0:3));
+    if(side>0){ m.quad(a[0],a[1],a[2],a[3],c,1.35); m.tri(a[2],tip,a[3],null,c,1.35); }
+    else { m.quad(a[1],a[0],a[3],a[2],c,1.35); m.tri(a[3],tip,a[2],null,c,1.35); }
+    // 窗间扶壁
+    m.box(xe+side*0.2,14,z-2.1,0.9,28,0.7,STONE_L,0);
+    m.cone(xe+side*0.2, z-2.1, 0.55, 28, 33, 4, STONE_D, 0, 0.78);
+  }
+  // 小尖塔（扶壁顶）
+  for(let i=0;i<5;i++){
+    const z=-17+i*8.5;
+    tower(side*37.0, z, 1.1, 40, 5, {rot:0.3});
+  }
+}
+
+// --- 门廊（正面三拱门）---
+m.box(0,10,18.9,30,20,3.2,STONE,0);
+m.taper(0,18.9,30,3.2,20,26,0.88,1.0,STONE_D,0);
+for(let i=-1;i<=1;i++){
+  const x=i*8.6, w=5.2, h=18;
+  const z=17.4, z2=20.56;
+  // 门洞（暗）
+  const a=[[x-w/2,0,z2],[x+w/2,0,z2],[x+w/2,h*0.6,z2],[x-w/2,h*0.6,z2]];
+  m.quad(a[1],a[0],a[3],a[2],[0.06,0.07,0.10],0);
+  // 门楣拱尖
+  const tip=[x,h,z2];
+  m.tri(a[2],tip,a[3],null,[0.06,0.07,0.10],0);
+  // 拱上发光窗
+  lancet(x, h*0.62, z2+0.05, 1, w*0.62, 4.5, colOf(i+2));
+  // 门柱
+  m.box(x-w/2-0.5,h*0.42,z2,1.0,h*0.84,1.4,STONE_L,0);
+  m.box(x+w/2+0.5,h*0.42,z2,1.0,h*0.84,1.4,STONE_L,0);
+  m.cone(x-w/2-0.5,z2,0.6,h*0.84,h*0.84+3.2,4,STONE_D,0,0.78);
+  m.cone(x+w/2+0.5,z2,0.6,h*0.84,h*0.84+3.2,4,STONE_D,0,0.78);
+}
+// 台阶
+m.box(0,0.35,21.5,52,0.7,7,STONE_L,0);
+m.box(0,0.2,25.5,60,0.4,4,STONE_D,0);
+
+// ===== 巴塞罗那街区（Eixample 方块网格）=====
+const BLOCK = 92, STREET = 18, PITCH = BLOCK+STREET;
+const eix = []; // 街区外沿方块
+for(let gx=-4; gx<=4; gx++){
+  for(let gz=-5; gz<=3; gz++){
+    const cx = gx*PITCH + 46, cz = gz*PITCH;
+    // 避开教堂用地
+    if(Math.abs(cx) < 120 && cz > -60 && cz < 120) continue;
+    // 教堂广场两侧留空（前景广场）
+    if(Math.abs(cx) < 100 && cz > 40 && cz < 420) continue;
+    eix.push({cx,cz});
+  }
+}
+let nb = 0;
+for(const b of eix){
+  const x0=b.cx-BLOCK/2, x1=b.cx+BLOCK/2, z0=b.cz-BLOCK/2, z1=b.cz+BLOCK/2;
+  // 方块外圈楼（4 栋联排，围合内院）
+  const hh = 18 + rnd()*7;
+  const col = mix3([0.86,0.74,0.58],[0.78,0.60,0.46], rnd());  // 米色/赭石
+  const colD = [col[0]*0.8,col[1]*0.8,col[2]*0.8];
+  const depth = 20;
+  // 4 边
+  const segs = [
+    [x0, z0, BLOCK, depth],              // 后
+    [x0, z1-depth, BLOCK, depth],        // 前
+    [x0, z0+depth, depth, BLOCK-2*depth],// 左
+    [x1-depth, z0+depth, depth, BLOCK-2*depth],// 右
+  ];
+  for(const s of segs){
+    const w=s[2], d=s[3];
+    const h2 = hh + (rnd()-0.5)*3;
+    m.box(s[0]+w/2, h2/2, s[1]+d/2, w, h2, d, col, 0);
+    // 屋顶：平顶 + 小塔楼
+    m.box(s[0]+w/2, h2+0.4, s[1]+d/2, w+0.8, 0.8, d+0.8, colD, 0);
+    // 窗格（细长条带，简化成暗色凹槽条）
+    const faces = [];
+    if(s[1]===z0) faces.push([s[0], s[1], s[2], 0]);           // 朝 -z
+    if(s[1]===z1-depth) faces.push([s[0], s[1]+d, s[2], 1]); // 朝 +z
+    faces.push([s[0], s[1]+d/2, s[3], 2]);                     // 朝 -x
+    faces.push([s[0]+w, s[1]+d/2, s[3], 3]);                   // 朝 +x
+    for(const f of faces){
+      const rows = 4;
+      for(let r=1;r<rows;r++){
+        const y = h2*r/rows;
+        if(f[3]===0){
+          const z=s[1]-0.06, xa=f[0], xb=f[0]+f[2];
+          m.quad([xb,y-0.9,z],[xa,y-0.9,z],[xa,y+0.9,z],[xb,y+0.9,z],[0.30,0.24,0.20],0.0);
+        } else if(f[3]===1){
+          const z=f[1]+0.06, xa=f[0], xb=f[0]+f[2];
+          m.quad([xa,y-0.9,z],[xb,y-0.9,z],[xb,y+0.9,z],[xa,y+0.9,z],[0.30,0.24,0.20],0.0);
+        } else if(f[3]===2){
+          const x=f[0]-0.06, za=f[1]-f[2]/2, zb=f[1]+f[2]/2;
+          m.quad([x,y-0.9,za],[x,y-0.9,zb],[x,y+0.9,zb],[x,y+0.9,za],[0.30,0.24,0.20],0.0);
+        } else {
+          const x=f[0]+0.06, za=f[1]-f[2]/2, zb=f[1]+f[2]/2;
+          m.quad([x,y-0.9,zb],[x,y-0.9,za],[x,y+0.9,za],[x,y+0.9,zb],[0.30,0.24,0.20],0.0);
+        }
+      }
+      // 少量亮窗
+      const nlit = 2+Math.floor(rnd()*3);
+      for(let k=0;k<nlit;k++){
+        const y = h2*(1+Math.floor(rnd()*3))/4;
+        const tt = rnd();
+        const lit=[1.0,0.72,0.35];
+        if(f[3]<=1){ const z=(f[3]===0?f[1]-0.12:f[1]+0.12); const x=f[0]+tt*f[2];
+          m.quad([x-1.2,y-0.8,z],[x+1.2,y-0.8,z],[x+1.2,y+0.8,z],[x-1.2,y+0.8,z],lit,0.22); }
+        else { const x=(f[3]===2?f[0]-0.12:f[0]+0.12); const z=f[1]-f[2]/2+tt*f[2];
+          m.quad([x,y-0.8,z-1.2],[x,y-0.8,z+1.2],[x,y+0.8,z+1.2],[x,y+0.8,z-1.2],lit,0.22); }
+      }
+    }
+    // 小塔楼 / 屋顶设备
+    const nt = 1+Math.floor(rnd()*3);
+    for(let k=0;k<nt;k++){
+      const tx=s[0]+2+rnd()*(w-4), tz=s[1]+2+rnd()*(d-4);
+      const th=3+rnd()*4;
+      m.box(tx,h2+0.8+th/2,tz,3.2,th,3.2,colD,0);
+      m.cone(tx,tz,2.4,h2+0.8+th,h2+0.8+th+2.2,4,colD,0,0.78);
+    }
+  }
+  nb++;
+}
+
+// ===== 广场地面 =====
+const GROUND = [0.52,0.47,0.42];
+{
+  const G=1400;
+  m.quad([-G,0,G],[G,0,G],[G,0,-G],[-G,0,-G],GROUND,0);
+}
+// 广场铺装条纹（浅色石板，逆光下产生高光带）
+for(let i=0;i<34;i++){
+  const z = 26 + i*7.2;
+  m.quad([-90,0.03,z+3.2],[90,0.03,z+3.2],[90,0.03,z],[-90,0.03,z],[0.62,0.57,0.50],0);
+}
+// 广场行道树（逆光剪影 + 半透叶）
+for(let i=0;i<16;i++){
+  const side = (i%2===0)?-1:1;
+  const x = side*(58 + (i>>1)*9), z = 34 + (i>>1)*14;
+  m.box(x,3.2,z,0.8,6.4,0.8,[0.22,0.17,0.13],0);
+  m.prism(x,z,3.6,2.2,5.6,11.5,7,[0.16,0.30,0.14],0);
+  m.cone(x,z,2.2,11.5,14.2,7,[0.13,0.25,0.12],0);
+  parts++;
+}
+
+// ===== 人影（细长体，逆光剪影）=====
+const people = [];
+for(let i=0;i<70;i++){
+  const x = (rnd()-0.5)*150, z = 34 + rnd()*200;
+  people.push({x,z,h:1.55+rnd()*0.45,ph:rnd()*TAU,sp:0.5+rnd()*1.0,dir:rnd()*TAU});
+}
+// 画人：身体 + 头（用锥台）
+function addPerson(px,pz,h){
+  m.taper(px,pz,0.55,0.42,0,h*0.86,0.55,0.6,[0.07,0.07,0.09],0);
+  m.prism(px,pz,0.19,0.17,h*0.86,h*1.0,6,[0.07,0.07,0.09],0);
+}
+
+// ---------- 上传到 GPU ----------
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+const f32 = new Float32Array(m.data);
+gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STATIC_DRAW);
+const STRIDE = FPV*4;
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,STRIDE,0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,STRIDE,12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2,3,gl.FLOAT,false,STRIDE,24);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3,1,gl.FLOAT,false,STRIDE,36);
+const vcount = m.count;
+
+// 动态影子：每帧重写一小段 buffer（人 + 影子），单 buffer 追加
+const dynStart = vcount;
+const dyn = new Float32Array(70*2*12*FPV);
+const dynBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+gl.bufferData(gl.ARRAY_BUFFER, dyn.byteLength, gl.DYNAMIC_DRAW);
+let dynCount = 0;
+
+function buildDyn(t){
+  let o=0, n=0;
+  const put=(x,y,z,nx,ny,nz,c,e)=>{ dyn[o++]=x;dyn[o++]=y;dyn[o++]=z;dyn[o++]=nx;dyn[o++]=ny;dyn[o++]=nz;dyn[o++]=c[0];dyn[o++]=c[1];dyn[o++]=c[2];dyn[o++]=e; n++; };
+  const quad=(a,b,c,d,col,em)=>{ const u=[b[0]-a[0],b[1]-a[1],b[2]-a[2]],v=[c[0]-a[0],c[1]-a[1],c[2]-a[2]]; const nn=norm3(cross(u,v));
+    put(a[0],a[1],a[2],nn[0],nn[1],nn[2],col,em); put(b[0],b[1],b[2],nn[0],nn[1],nn[2],col,em); put(c[0],c[1],c[2],nn[0],nn[1],nn[2],col,em);
+    put(a[0],a[1],a[2],nn[0],nn[1],nn[2],col,em); put(c[0],c[1],c[2],nn[0],nn[1],nn[2],col,em); put(d[0],d[1],d[2],nn[0],nn[1],nn[2],col,em); };
+  for(let i=0;i<70;i++){
+    const p=people[i];
+    const tt = t*0.06*p.sp;
+    const px = p.x + Math.cos(p.dir+Math.sin(tt*3)*0.8)*3.5*Math.sin(tt*1.7);
+    const pz = p.z + Math.sin(p.dir+Math.sin(tt*3)*0.8)*3.5*Math.cos(tt*1.3);
+    const h=p.h, w=0.5;
+    // 十字片（两个竖直面），剪影足够
+    const c=[0.05,0.05,0.07];
+    quad([px-w,0,pz],[px+w,0,pz],[px+w,h,pz],[px-w,h,pz],c,0);
+    quad([px,0,pz-w],[px,0,pz+w],[px,h,pz+w],[px,h,pz-w],c,0);
+    // 影子：沿太阳方向的反向拉长（太阳在 -z，影子向 +z）
+    const sl = h*4.6;
+    quad([px-w*0.9,0.04,pz],[px+w*0.9,0.04,pz],[px+w*0.25,0.04,pz+sl],[px-w*0.25,0.04,pz+sl],[0.10,0.09,0.10],-1.0);
+  }
+  dynCount=n;
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, dyn, 0, o);
+  return dynCount;
+}
+
+// ---------- 着色器 ----------
+const VS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 aCol;
+layout(location=3) in float aEm;
+uniform mat4 uVP;
+uniform float uTime;
+out vec3 vPos; out vec3 vNor; out vec3 vCol; out float vEm;
+void main(){
+  vPos=aPos; vNor=aNor; vCol=aCol; vEm=aEm;
+  gl_Position = uVP * vec4(aPos,1.0);
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNor; in vec3 vCol; in float vEm;
+uniform vec3 uCam; uniform vec3 uSun; uniform float uTime; uniform vec2 uRes;
+out vec4 frag;
+
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+
+// 逆光：太阳在教堂背后，太阳方向 = uSun（指向太阳）
+vec3 skyColor(vec3 d){
+  float h = clamp(d.y,0.0,1.0);
+  float sd = max(dot(normalize(d), uSun), 0.0);
+  vec3 zen = vec3(0.10,0.18,0.42);
+  vec3 mid = vec3(0.95,0.48,0.22);
+  vec3 hor = vec3(1.00,0.66,0.34);
+  vec3 c = mix(hor, mid, smoothstep(0.0,0.22,h));
+  c = mix(c, zen, smoothstep(0.12,0.62,h));
+  c += vec3(1.0,0.62,0.28)*pow(sd,6.0)*0.30;
+  c += vec3(1.0,0.82,0.52)*pow(sd,48.0)*0.60;
+  return c;
+}
+
+void main(){
+  vec3 N = normalize(vNor + vec3(0.0,1e-5,0.0));
+  vec3 V = normalize(uCam - vPos);
+  vec3 L = uSun;                        // 指向太阳（背光）
+  float ndl = dot(N,L);
+  float diff = max(ndl,0.0);
+  // 逆光下主体：环境光来自天空（冷）+ 地面反弹（暖）
+  float skyAmb = 0.5+0.5*N.y;
+  vec3 amb = mix(vec3(0.20,0.13,0.10), vec3(0.20,0.26,0.40), skyAmb);
+  // 边缘光：逆光轮廓
+  float fres = pow(1.0-max(dot(N,V),0.0), 3.0);
+  float rim = fres * (0.35 + 0.65*max(dot(-V,L),0.0));
+  // 次表面感：背光面被天空暖光洗亮
+  float back = max(-ndl,0.0);
+
+  vec3 col;
+  if(vEm < -0.5){
+    // 影子：半透明压暗（配合 blend）
+    frag = vec4(0.03,0.025,0.05,0.58);
+    return;
+  }
+  if(vEm > 0.01){
+    // 发光体：彩窗/灯窗，逆光下更亮
+    float flick = 0.92 + 0.08*sin(uTime*1.3 + vPos.x*0.7 + vPos.y*0.35);
+    float backlit = 1.0 + 0.9*max(dot(-V,L),0.0);
+    col = vCol * vEm * flick * backlit * 0.75;
+    // 玻璃内部纹理
+    float g = hash(floor(vPos.xy*1.6) + floor(vPos.z*1.6));
+    col *= 0.86 + 0.28*g;
+    col += vec3(1.0,0.95,0.8)*0.06*vEm;
+  } else {
+    vec3 base = vCol;
+    col = base * amb * 0.35;
+    col += base * vec3(1.0,0.62,0.30) * back * 0.08;       // 背光暖洗
+    col += base * vec3(1.0,0.74,0.42) * diff * 0.85;       // 受光面
+    float rimK = (N.y > 0.9) ? 0.25 : 1.0;
+    col += vec3(1.0,0.78,0.45) * rim * 1.25 * rimK;        // 轮廓光
+    // 地面：逆光掠射高光
+    if(N.y > 0.9){
+      vec3 H = normalize(L+V);
+      float sp = pow(max(dot(N,H),0.0), 40.0);
+      col += vec3(1.0,0.72,0.40)*sp*0.55;
+    }
+  }
+
+  // 彩窗投影光斑：投在广场地面（z>24 的地面，靠近教堂正面）
+  if(N.y > 0.9 && vPos.z > 26.0 && vPos.z < 300.0 && abs(vPos.x) < 120.0){
+    // 光从 -z 射向 +z，投影到地面：沿太阳方向反推回立面平面 z=17.4
+    vec3 d = -L;                                   // 光线行进方向
+    float tHit = (17.4 - vPos.z) / d.z;            // d.z>0 → tHit<0
+    vec3 hit = vPos + d*tHit;
+    float hx = hit.x, hy = hit.y;
+    float ptc = 0.0; vec3 pcol = vec3(0.0);
+    // 玫瑰窗投影
+    float rr = length(vec2(hx, hy-40.0));
+    if(rr < 9.5 && hy>0.0){
+      float ang = atan(hy-40.0, hx);
+      float seg = floor(ang/6.2832*16.0);
+      vec3 pc = mod(seg,2.0)<0.5 ? vec3(0.12,0.50,1.0) : vec3(0.10,0.95,0.80);
+      if(rr < 6.3) pc = mod(seg,3.0)<0.5 ? vec3(0.35,1.0,0.45) : vec3(0.10,0.95,0.80);
+      if(rr < 2.8) pc = vec3(0.10,0.50,1.0);
+      float m = smoothstep(9.5,8.8,rr)*smoothstep(0.0,1.2,hy);
+      float spk = smoothstep(0.06,0.20,abs(fract(ang/6.2832*16.0)-0.5));
+      float rng = 0.70 + 0.30*sin(rr*1.9);
+      m *= (0.30 + 0.70*spk)*rng;
+      pcol = pc*m; ptc = max(ptc,m);
+    }
+    // 尖拱窗投影
+    for(int i=-3;i<=3;i++){
+      if(i==0) continue;
+      float fx = float(i)*6.4;
+      float bw = 1.7, by = 14.0, bh = 8.0;
+      float dx = abs(hx-fx);
+      if(dx < bw && hy > by && hy < by+bh){
+        vec3 pc = (mod(float(i+3),2.0)<0.5) ? vec3(0.10,0.95,0.80) : vec3(0.12,0.50,1.0);
+        pcol = pc; ptc = 1.0;
+      }
+      float dx2 = abs(hx-fx);
+      if(dx2 < 1.3 && hy > 29.5 && hy < 38.5){
+        pcol = vec3(0.35,1.0,0.45); ptc = 1.0;
+      }
+    }
+    float fd = smoothstep(300.0,230.0,vPos.z) * smoothstep(26.0,34.0,vPos.z);
+    col = mix(col, col*0.62 + pcol*0.95, ptc*0.72*fd);
+    col += pcol*0.22*ptc*fd;
+  }
+
+  // 大气透视：越远越淡越蓝/越金
+  float dist = length(vPos - uCam);
+  float fog = 1.0 - exp(-dist*0.0010);
+  vec3 fogc = mix(vec3(0.42,0.40,0.50), vec3(0.88,0.60,0.34), smoothstep(-0.2,0.9,dot(-V,L)));
+  col = mix(col, fogc, clamp(fog,0.0,0.90));
+
+  frag = vec4(col,1.0);
+}`;
+
+// ---------- 全屏天空 pass（天空 + 太阳 + 星芒 + 云 + 光晕）----------
+const SKY_VS = `#version 300 es
+out vec2 vUV;
+void main(){
+  vec2 p = vec2((gl_VertexID<<1)&2, gl_VertexID&2);
+  vUV = p*2.0-1.0;
+  gl_Position = vec4(p*2.0-1.0, 0.9999, 1.0);
+}`;
+const SKY_FS = `#version 300 es
+precision highp float;
+in vec2 vUV;
+uniform mat4 uInvVP; uniform vec3 uSun; uniform vec3 uCam; uniform float uTime;
+out vec4 frag;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+float noise(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y);
+}
+float fbm(vec2 p){ float a=0.5,s=0.0; for(int i=0;i<5;i++){ s+=a*noise(p); p*=2.03; a*=0.5; } return s; }
+vec3 skyColor(vec3 d){
+  float h = clamp(d.y,0.0,1.0);
+  float sd = max(dot(normalize(d), uSun), 0.0);
+  vec3 zen = vec3(0.10,0.18,0.42);
+  vec3 mid = vec3(0.95,0.48,0.22);
+  vec3 hor = vec3(1.00,0.66,0.34);
+  vec3 c = mix(hor, mid, smoothstep(0.0,0.20,h));
+  c = mix(c, zen, smoothstep(0.10,0.60,h));
+  c += vec3(1.0,0.62,0.28)*pow(sd,5.0)*0.30;
+  c += vec3(1.0,0.82,0.52)*pow(sd,40.0)*0.60;
+  return c;
+}
+void main(){
+  vec4 p0 = uInvVP*vec4(vUV,-1.0,1.0);
+  vec4 p1 = uInvVP*vec4(vUV, 1.0,1.0);
+  vec3 d = normalize(p1.xyz/p1.w - p0.xyz/p0.w);
+  vec3 col = skyColor(d);
+
+  // 云：投影到高空平面，逆光下边缘发亮
+  if(d.y > 0.005){
+    vec2 uv = d.xz/(d.y+0.08);
+    float t = uTime*0.006;
+    float c1 = fbm(uv*0.55 + vec2(t, t*0.6));
+    float c2 = fbm(uv*1.4 - vec2(t*1.6, t*0.4));
+    float cl = smoothstep(0.44,0.74, c1*0.72 + c2*0.36);
+    float sd = max(dot(d,uSun),0.0);
+    vec3 cc = mix(vec3(0.30,0.24,0.30), vec3(0.95,0.62,0.36), pow(sd,1.5));
+    cc += vec3(1.0,0.80,0.52)*pow(sd,8.0)*0.9;      // 逆光云边
+    float fade = smoothstep(0.005,0.12,d.y);
+    col = mix(col, cc, cl*0.80*fade);
+  }
+
+  // 太阳星芒
+  vec3 sd3 = uSun;
+  float cs = max(dot(d, sd3), 0.0);
+  float disc = smoothstep(0.9990, 0.9997, cs);
+  col += vec3(1.0,0.93,0.75)*disc*3.0;
+  // 射线星芒（用屏幕空间的十字 + 斜向）
+  vec2 dir2 = normalize(uSun.xy - vec2(0.0));
+  float ang = atan(d.y - uSun.y, d.x - uSun.x);
+  float star = pow(abs(cos(ang*3.0)), 60.0)*pow(cs, 220.0);
+  float star2 = pow(abs(cos(ang*7.0+0.5)), 120.0)*pow(cs, 900.0);
+  col += vec3(1.0,0.86,0.58)*(star*1.6 + star2*2.4);
+  // 呼吸光晕
+  float breathe = 0.90 + 0.10*sin(uTime*0.9);
+  col += vec3(1.0,0.66,0.30)*pow(cs, 14.0)*0.38*breathe;
+  col += vec3(1.0,0.90,0.66)*pow(cs, 180.0)*1.0*breathe;
+
+  frag = vec4(col,1.0);
+}`;
+
+// ---------- 后期合成（色调映射 + 光晕叠加 + 暗角）----------
+const POST_VS = SKY_VS;
+const POST_FS = `#version 300 es
+precision highp float;
+in vec2 vUV;
+uniform sampler2D uTex; uniform vec2 uRes; uniform float uTime;
+uniform vec3 uSunScreen;   // 太阳在屏幕上的位置（uv），w 用 x
+out vec4 frag;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+void main(){
+  vec2 uv = vUV*0.5+0.5;
+  vec3 c = texture(uTex, uv).rgb;
+  // 屏幕空间镜头光晕：横向条纹 + 光晕 + 星芒（太阳位置）
+  vec2 sv = uSunScreen.xy;
+  vec2 dv = uv - sv;
+  vec2 dva = vec2(dv.x*uRes.x/uRes.y, dv.y);
+  float r = length(dva);
+  float streak = exp(-abs(dva.y)*70.0)*exp(-r*2.0);
+  float ghost = exp(-r*r*7.0);
+  float ang = atan(dva.y, dva.x);
+  float starP = pow(abs(cos(ang*2.0)), 90.0)*exp(-r*3.0);
+  float starP2 = pow(abs(cos(ang*3.0+0.4)), 180.0)*exp(-r*5.0);
+  c += vec3(1.0,0.72,0.38)*(streak*0.14 + ghost*0.13);
+  c += vec3(1.0,0.90,0.66)*(starP*0.50 + starP2*0.36);
+  // 暗角
+  float v = smoothstep(1.35,0.35,length(vUV));
+  c *= mix(0.70,1.0,v);
+  // 柔和肩部压缩（保持手工调好的色相）
+  c = 1.45*c/(1.0+0.45*c);
+  c = clamp(c,0.0,1.0);
+  c += (hash(gl_FragCoord.xy)-0.5)*0.012;
+  frag = vec4(c,1.0);
+}`;
+
+// ---------- 编译 ----------
+function sh(type,src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function prog(vs,fs){
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,vs)); gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const pMesh = prog(VS,FS);
+const pSky  = prog(SKY_VS,SKY_FS);
+const pPost = prog(POST_VS,POST_FS);
+
+const U = (p,n)=>gl.getUniformLocation(p,n);
+const uMesh = {vp:U(pMesh,'uVP'),cam:U(pMesh,'uCam'),sun:U(pMesh,'uSun'),time:U(pMesh,'uTime'),res:U(pMesh,'uRes')};
+const uSky  = {ivp:U(pSky,'uInvVP'),sun:U(pSky,'uSun'),cam:U(pSky,'uCam'),time:U(pSky,'uTime')};
+const uPost = {tex:U(pPost,'uTex'),res:U(pPost,'uRes'),time:U(pPost,'uTime'),sun:U(pPost,'uSunScreen')};
+
+// ---------- 矩阵 ----------
+function perspective(fovy,aspect,n,f){
+  const t=1/Math.tan(fovy/2);
+  return [t/aspect,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,(2*f*n)/(n-f),0];
+}
+function lookAt(eye,center,up){
+  const f=norm3([center[0]-eye[0],center[1]-eye[1],center[2]-eye[2]]);
+  const s=norm3(cross(f,up)), u=cross(s,f);
+  return [s[0],u[0],-f[0],0, s[1],u[1],-f[1],0, s[2],u[2],-f[2],0,
+          -(s[0]*eye[0]+s[1]*eye[1]+s[2]*eye[2]), -(u[0]*eye[0]+u[1]*eye[1]+u[2]*eye[2]), (f[0]*eye[0]+f[1]*eye[1]+f[2]*eye[2]), 1];
+}
+function mul(a,b){
+  const o=new Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++){
+    let s=0; for(let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k];
+    o[c*4+r]=s;
+  }
+  return o;
+}
+function invert(m){
+  const inv=new Array(16);
+  inv[0]=m[5]*m[10]*m[15]-m[5]*m[11]*m[14]-m[9]*m[6]*m[15]+m[9]*m[7]*m[14]+m[13]*m[6]*m[11]-m[13]*m[7]*m[10];
+  inv[4]=-m[4]*m[10]*m[15]+m[4]*m[11]*m[14]+m[8]*m[6]*m[15]-m[8]*m[7]*m[14]-m[12]*m[6]*m[11]+m[12]*m[7]*m[10];
+  inv[8]=m[4]*m[9]*m[15]-m[4]*m[11]*m[13]-m[8]*m[5]*m[15]+m[8]*m[7]*m[13]+m[12]*m[5]*m[11]-m[12]*m[7]*m[9];
+  inv[12]=-m[4]*m[9]*m[14]+m[4]*m[10]*m[13]+m[8]*m[5]*m[14]-m[8]*m[6]*m[13]-m[12]*m[5]*m[10]+m[12]*m[6]*m[9];
+  inv[1]=-m[1]*m[10]*m[15]+m[1]*m[11]*m[14]+m[9]*m[2]*m[15]-m[9]*m[3]*m[14]-m[13]*m[2]*m[11]+m[13]*m[3]*m[10];
+  inv[5]=m[0]*m[10]*m[15]-m[0]*m[11]*m[14]-m[8]*m[2]*m[15]+m[8]*m[3]*m[14]+m[12]*m[2]*m[11]-m[12]*m[3]*m[10];
+  inv[9]=-m[0]*m[9]*m[15]+m[0]*m[11]*m[13]+m[8]*m[1]*m[15]-m[8]*m[3]*m[13]-m[12]*m[1]*m[11]+m[12]*m[3]*m[9];
+  inv[13]=m[0]*m[9]*m[14]-m[0]*m[10]*m[13]-m[8]*m[1]*m[14]+m[8]*m[2]*m[13]+m[12]*m[1]*m[10]-m[12]*m[2]*m[9];
+  inv[2]=m[1]*m[6]*m[15]-m[1]*m[7]*m[14]-m[5]*m[2]*m[15]+m[5]*m[3]*m[14]+m[13]*m[2]*m[7]-m[13]*m[3]*m[6];
+  inv[6]=-m[0]*m[6]*m[15]+m[0]*m[7]*m[14]+m[4]*m[2]*m[15]-m[4]*m[3]*m[14]-m[12]*m[2]*m[7]+m[12]*m[3]*m[6];
+  inv[10]=m[0]*m[5]*m[15]-m[0]*m[7]*m[13]-m[4]*m[1]*m[15]+m[4]*m[3]*m[13]+m[12]*m[1]*m[7]-m[12]*m[3]*m[5];
+  inv[14]=-m[0]*m[5]*m[14]+m[0]*m[6]*m[13]+m[4]*m[1]*m[14]-m[4]*m[2]*m[13]-m[12]*m[1]*m[6]+m[12]*m[2]*m[5];
+  inv[3]=-m[1]*m[6]*m[11]+m[1]*m[7]*m[10]+m[5]*m[2]*m[11]-m[5]*m[3]*m[10]-m[9]*m[2]*m[7]+m[9]*m[3]*m[6];
+  inv[7]=m[0]*m[6]*m[11]-m[0]*m[7]*m[10]-m[4]*m[2]*m[11]+m[4]*m[3]*m[10]+m[8]*m[2]*m[7]-m[8]*m[3]*m[6];
+  inv[11]=-m[0]*m[5]*m[11]+m[0]*m[7]*m[9]+m[4]*m[1]*m[11]-m[4]*m[3]*m[9]-m[8]*m[1]*m[7]+m[8]*m[3]*m[5];
+  inv[15]=m[0]*m[5]*m[10]-m[0]*m[6]*m[9]-m[4]*m[1]*m[10]+m[4]*m[2]*m[9]+m[8]*m[1]*m[6]-m[8]*m[2]*m[5];
+  let det=m[0]*inv[0]+m[1]*inv[4]+m[2]*inv[8]+m[3]*inv[12];
+  det=1/det;
+  for(let i=0;i<16;i++) inv[i]*=det;
+  return inv;
+}
+function xform(m,v){
+  const x=v[0],y=v[1],z=v[2];
+  const w=m[3]*x+m[7]*y+m[11]*z+m[15];
+  return [(m[0]*x+m[4]*y+m[8]*z+m[12])/w,(m[1]*x+m[5]*y+m[9]*z+m[13])/w,(m[2]*x+m[6]*y+m[10]*z+m[14])/w,w];
+}
+
+// ---------- FBO（自适应降采样）----------
+const fbo = gl.createFramebuffer();
+const tex = gl.createTexture();
+const rbo = gl.createRenderbuffer();
+let RW=0, RH=0, scale=1.0;
+function setScale(s){
+  scale = s;
+  const w = Math.max(320, Math.round(canvas.width*s)), h = Math.max(180, Math.round(canvas.height*s));
+  if(w===RW && h===RH) return;
+  RW=w; RH=h;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,RW,RH,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rbo);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, RW, RH);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rbo);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  const w = Math.max(320, Math.floor(window.innerWidth*dpr)), h = Math.max(180, Math.floor(window.innerHeight*dpr));
+  if(canvas.width!==w || canvas.height!==h){ canvas.width=w; canvas.height=h; }
+  setScale(scale);
+}
+window.addEventListener('resize', resize);
+resize();
+
+gl.enable(gl.DEPTH_TEST);
+gl.disable(gl.CULL_FACE);
+
+// ---------- 太阳 ----------
+// 太阳在教堂背后（-z 方向），高度低
+const SUN = norm3([0.06, 0.22, -1.0]);
+hud.textContent = `案例06 · WebGL2 · ${vcount.toLocaleString()} verts · 18 塔 · ${nb} 街区 · ${people.length} 人`;
+
+// ---------- 主循环 ----------
+let t0 = performance.now(), frames=0, acc=0, lastT=t0, fps=60, slowStreak=0;
+function frame(now){
+  const t = (now - t0)/1000;
+  const dt = Math.min(0.1,(now-lastT)/1000); lastT=now;
+  // 帧率统计 + 自适应降采样
+  acc += dt; frames++;
+  if(acc >= 0.75){
+    fps = frames/acc; frames=0; acc=0;
+    if(fps < 22 && scale > 0.4){ slowStreak++; if(slowStreak>=2){ setScale(Math.max(0.4, scale-0.15)); slowStreak=0; } }
+    else if(fps > 52 && scale < 1.0){ setScale(Math.min(1.0, scale+0.1)); slowStreak=0; }
+    else slowStreak=0;
+  }
+
+  // 镜头缓慢推进
+  const push = (Math.sin(t*0.07)*0.5+0.5);
+  const cam = [6.0 + Math.sin(t*0.05)*5.0, 14.0 + Math.sin(t*0.08)*1.2, 380 - push*40];
+  const tgt = [0, 78, 0];
+  const up  = [0,1,0];
+  const aspect = canvas.width/canvas.height;
+  const P = perspective(0.70, aspect, 1.0, 2600.0);
+  const V = lookAt(cam, tgt, up);
+  const VP = mul(P,V);
+  const IVP = invert(VP);
+
+  // 1) 场景 -> FBO
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0,0,RW,RH);
+  gl.clearColor(0,0,0,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(pMesh);
+  gl.uniformMatrix4fv(uMesh.vp,false,new Float32Array(VP));
+  gl.uniform3fv(uMesh.cam, cam);
+  gl.uniform3fv(uMesh.sun, SUN);
+  gl.uniform1f(uMesh.time, t);
+  gl.uniform2f(uMesh.res, RW, RH);
+
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLES, 0, vcount);
+
+  // 动态人影
+  gl.bindVertexArray(dynVao);
+  const dn = buildDyn(t);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLES, 0, dn);
+  gl.disable(gl.BLEND);
+
+  // 2) 天空（深度 = 远平面）
+  gl.useProgram(pSky);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(false);
+  gl.uniformMatrix4fv(uSky.ivp,false,new Float32Array(IVP));
+  gl.uniform3fv(uSky.sun, SUN);
+  gl.uniform3fv(uSky.cam, cam);
+  gl.uniform1f(uSky.time, t);
+  gl.bindVertexArray(null);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  gl.depthMask(true);
+  gl.depthFunc(gl.LESS);
+
+  // 3) 后期
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.useProgram(pPost);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(uPost.tex,0);
+  gl.uniform2f(uPost.res, canvas.width, canvas.height);
+  gl.uniform1f(uPost.time, t);
+  // 太阳屏幕位置
+  const sp = xform(VP, [cam[0]+SUN[0]*5000, cam[1]+SUN[1]*5000, cam[2]+SUN[2]*5000]);
+  gl.uniform3f(uPost.sun, sp[0]*0.5+0.5, sp[1]*0.5+0.5, sp[2]);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+
+  requestAnimationFrame(frame);
+}
+const dynVao = gl.createVertexArray();
+gl.bindVertexArray(dynVao);
+gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,STRIDE,0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,STRIDE,12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2,3,gl.FLOAT,false,STRIDE,24);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3,1,gl.FLOAT,false,STRIDE,36);
+gl.bindVertexArray(null);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
