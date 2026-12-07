@@ -1,0 +1,1045 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>果冻骰子 · 软体物理</title>
+<style>
+  html,body{margin:0;height:100%;background:#12131a;overflow:hidden;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#e8eaf2}
+  #stage{position:fixed;inset:0}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #hud{position:fixed;left:16px;top:14px;pointer-events:none;line-height:1.7;font-size:13px;
+    text-shadow:0 1px 3px rgba(0,0,0,.6)}
+  #mode{display:inline-block;padding:3px 10px;border-radius:999px;font-weight:600;letter-spacing:.5px}
+  #mode.gpu{background:rgba(90,220,150,.18);color:#7fe6b0;border:1px solid rgba(127,230,176,.45)}
+  #mode.gl{background:rgba(255,196,90,.16);color:#ffd08a;border:1px solid rgba(255,208,138,.45)}
+  #pips{font-size:22px;letter-spacing:2px;margin-top:2px}
+  #tip{position:fixed;left:16px;bottom:14px;font-size:12px;opacity:.72;pointer-events:none;
+    text-shadow:0 1px 3px rgba(0,0,0,.6)}
+  #err{position:fixed;right:16px;top:14px;max-width:46vw;font-size:12px;color:#ff9a9a;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+<div id="hud">
+  <div><span id="mode">初始化中…</span></div>
+  <div id="pips"></div>
+  <div id="stat"></div>
+</div>
+<div id="tip">拖拽甩出＝掷 · 按住不动＝拉伸 · 单击骰子＝戳一下 · 空格＝重新掷</div>
+<div id="err"></div>
+<script id="app">
+"use strict";
+/* 软体果冻骰子：质点-弹簧 + 形状匹配（刚度混合）刚体近似，原生 WebGPU 渲染，WebGL2 兜底 */
+(function () {
+
+// ---------------------------------------------------------------- 常量
+const N = 4;                      // 每边质点数
+const VOX = 6;                    // 每边体素数（渲染用网格细分）
+const HS = 0.55;                  // 骰子半边长
+const SUB = 5;                    // 每帧物理子步
+const GRAV = -16.0;
+const FLOOR_Y = 0.0;
+
+// ---------------------------------------------------------------- 数学
+function m4ident() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+function m4mul(a, b, o) {
+  o = o || new Float32Array(16);
+  const r = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) {
+    r[c * 4 + rr] = a[rr] * b[c * 4] + a[4 + rr] * b[c * 4 + 1] + a[8 + rr] * b[c * 4 + 2] + a[12 + rr] * b[c * 4 + 3];
+  }
+  for (let i = 0; i < 16; i++) o[i] = r[i];
+  return o;
+}
+function m4persp(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), o = new Float32Array(16);
+  o[0] = f / aspect; o[5] = f; o[10] = far / (near - far); o[11] = -1; o[14] = far * near / (near - far);
+  return o;
+}
+function m4look(eye, at, up) {
+  let zx = eye[0] - at[0], zy = eye[1] - at[1], zz = eye[2] - at[2];
+  let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  const o = new Float32Array(16);
+  o[0] = xx; o[1] = yx; o[2] = zx; o[3] = 0;
+  o[4] = xy; o[5] = yy; o[6] = zy; o[7] = 0;
+  o[8] = xz; o[9] = yz; o[10] = zz; o[11] = 0;
+  o[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  o[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  o[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  o[15] = 1;
+  return o;
+}
+function m4inv(m) {
+  const o = new Float32Array(16);
+  const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3], a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7],
+    a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11], a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+  const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10,
+    b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12,
+    b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30,
+    b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!det) return m4ident();
+  det = 1 / det;
+  o[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+  o[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+  o[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+  o[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+  o[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+  o[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+  o[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+  o[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+  o[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+  o[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+  o[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+  o[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+  o[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+  o[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+  o[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+  o[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+  return o;
+}
+const v3sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const v3cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const v3norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+// ---------------------------------------------------------------- 软体：质点 + 形状匹配
+// 形状匹配：求最佳刚体变换（旋转 R + 平移 t），把质点拉向目标位置；alpha 越小越软。
+const P = N * N * N;
+const pos = new Float32Array(P * 3), vel = new Float32Array(P * 3), rest = new Float32Array(P * 3);
+const tgt = new Float32Array(P * 3);
+const invMass = new Float32Array(P);
+const pidx = (i, j, k) => (k * N + j) * N + i;
+
+(function buildRest() {
+  let n = 0;
+  for (let k = 0; k < N; k++) for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const s = (N - 1) / 2;
+    rest[n * 3] = (i - s) / s * HS;
+    rest[n * 3 + 1] = (j - s) / s * HS;
+    rest[n * 3 + 2] = (k - s) / s * HS;
+    invMass[n] = 1;
+    n++;
+  }
+})();
+const restCM = [0, 0, 0];
+// 形状匹配用的固定参考 Aqq（质心为原点）
+const Aqq = new Float32Array(9);
+(function buildAqq() {
+  for (let n = 0; n < P; n++) {
+    const x = rest[n * 3], y = rest[n * 3 + 1], z = rest[n * 3 + 2];
+    Aqq[0] += x * x; Aqq[1] += x * y; Aqq[2] += x * z;
+    Aqq[3] += y * x; Aqq[4] += y * y; Aqq[5] += y * z;
+    Aqq[6] += z * x; Aqq[7] += z * y; Aqq[8] += z * z;
+  }
+})();
+
+const R = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);   // 当前朝向
+const curAqq = new Float32Array(9);
+
+function polarRotation() {
+  // 从 Apq 求旋转：迭代法（Müller 的 A Robust Method to Extract the Rotational Part）
+  const Rm = R;
+  let omega = [0, 0, 0];
+  for (let it = 0; it < 8; it++) {
+    const r0 = [Rm[0], Rm[1], Rm[2]], r1 = [Rm[3], Rm[4], Rm[5]], r2 = [Rm[6], Rm[7], Rm[8]];
+    const a0 = [curAqq[0], curAqq[3], curAqq[6]], a1 = [curAqq[1], curAqq[4], curAqq[7]], a2 = [curAqq[2], curAqq[5], curAqq[8]];
+    omega = [
+      (v3cross(a0, r0)[0] + v3cross(a1, r1)[0] + v3cross(a2, r2)[0]) / (Math.abs(r0[0] * a0[0] + r0[1] * a0[1] + r0[2] * a0[2]) +
+        Math.abs(r1[0] * a1[0] + r1[1] * a1[1] + r1[2] * a1[2]) + Math.abs(r2[0] * a2[0] + r2[1] * a2[1] + r2[2] * a2[2]) + 1e-9),
+      (v3cross(a0, r0)[1] + v3cross(a1, r1)[1] + v3cross(a2, r2)[1]) / (Math.abs(r0[0] * a0[0] + r0[1] * a0[1] + r0[2] * a0[2]) +
+        Math.abs(r1[0] * a1[0] + r1[1] * a1[1] + r1[2] * a1[2]) + Math.abs(r2[0] * a2[0] + r2[1] * a2[1] + r2[2] * a2[2]) + 1e-9),
+      (v3cross(a0, r0)[2] + v3cross(a1, r1)[2] + v3cross(a2, r2)[2]) / (Math.abs(r0[0] * a0[0] + r0[1] * a0[1] + r0[2] * a0[2]) +
+        Math.abs(r1[0] * a1[0] + r1[1] * a1[1] + r1[2] * a1[2]) + Math.abs(r2[0] * a2[0] + r2[1] * a2[1] + r2[2] * a2[2]) + 1e-9)
+    ];
+    const w = Math.hypot(omega[0], omega[1], omega[2]);
+    if (w < 1e-9) break;
+    const ang = Math.min(w, 1.0);
+    const ax = [omega[0] / w, omega[1] / w, omega[2] / w];
+    const s = Math.sin(ang), c = Math.cos(ang), t = 1 - c;
+    const dR = [
+      t * ax[0] * ax[0] + c, t * ax[0] * ax[1] + s * ax[2], t * ax[0] * ax[2] - s * ax[1],
+      t * ax[0] * ax[1] - s * ax[2], t * ax[1] * ax[1] + c, t * ax[1] * ax[2] + s * ax[0],
+      t * ax[0] * ax[2] + s * ax[1], t * ax[1] * ax[2] - s * ax[0], t * ax[2] * ax[2] + c
+    ];
+    const nR = new Float32Array(9);
+    for (let c2 = 0; c2 < 3; c2++) for (let r2 = 0; r2 < 3; r2++) {
+      nR[r2 * 3 + c2] = dR[r2 * 3] * Rm[c2] + dR[r2 * 3 + 1] * Rm[3 + c2] + dR[r2 * 3 + 2] * Rm[6 + c2];
+    }
+    Rm.set(nR);
+  }
+}
+
+function shapeMatch(alpha) {
+  let cx = 0, cy = 0, cz = 0, m = 0;
+  for (let n = 0; n < P; n++) { const w = invMass[n]; cx += pos[n * 3] * w; cy += pos[n * 3 + 1] * w; cz += pos[n * 3 + 2] * w; m += w; }
+  cx /= m; cy /= m; cz /= m;
+  curAqq.fill(0);
+  for (let n = 0; n < P; n++) {
+    const w = invMass[n];
+    const px = pos[n * 3] - cx, py = pos[n * 3 + 1] - cy, pz = pos[n * 3 + 2] - cz;
+    const qx = rest[n * 3], qy = rest[n * 3 + 1], qz = rest[n * 3 + 2];
+    curAqq[0] += w * px * qx; curAqq[1] += w * px * qy; curAqq[2] += w * px * qz;
+    curAqq[3] += w * py * qx; curAqq[4] += w * py * qy; curAqq[5] += w * py * qz;
+    curAqq[6] += w * pz * qx; curAqq[7] += w * pz * qy; curAqq[8] += w * pz * qz;
+  }
+  polarRotation();
+  for (let n = 0; n < P; n++) {
+    const qx = rest[n * 3], qy = rest[n * 3 + 1], qz = rest[n * 3 + 2];
+    const gx = R[0] * qx + R[1] * qy + R[2] * qz;
+    const gy = R[3] * qx + R[4] * qy + R[5] * qz;
+    const gz = R[6] * qx + R[7] * qy + R[8] * qz;
+    tgt[n * 3] = cx + gx; tgt[n * 3 + 1] = cy + gy; tgt[n * 3 + 2] = cz + gz;
+    pos[n * 3] += (tgt[n * 3] - pos[n * 3]) * alpha;
+    pos[n * 3 + 1] += (tgt[n * 3 + 1] - pos[n * 3 + 1]) * alpha;
+    pos[n * 3 + 2] += (tgt[n * 3 + 2] - pos[n * 3 + 2]) * alpha;
+  }
+}
+
+// 距离约束（结构 + 剪切 + 弯曲），给形状匹配加「局部抗压」细节
+const dist = [];   // [i,j,restLen,stiff]
+(function buildDist() {
+  for (let k = 0; k < N; k++) for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const a = pidx(i, j, k);
+    for (let dk = -1; dk <= 1; dk++) for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      if (!di && !dj && !dk) continue;
+      const ii = i + di, jj = j + dj, kk = k + dk;
+      if (ii < 0 || jj < 0 || kk < 0 || ii >= N || jj >= N || kk >= N) continue;
+      const b = pidx(ii, jj, kk);
+      if (b < a) continue;
+      const d = Math.hypot(di, dj, dk);
+      const stiff = d === 1 ? 0.5 : (d === Math.SQRT2 ? 0.35 : 0.3);
+      const ax = rest[a * 3] - rest[b * 3], ay = rest[a * 3 + 1] - rest[b * 3 + 1], az = rest[a * 3 + 2] - rest[b * 3 + 2];
+      dist.push([a, b, Math.hypot(ax, ay, az), stiff]);
+    }
+  }
+})();
+
+function solveDist() {
+  for (let c = 0; c < dist.length; c++) {
+    const d = dist[c], a = d[0], b = d[1];
+    const dx = pos[b * 3] - pos[a * 3], dy = pos[b * 3 + 1] - pos[a * 3 + 1], dz = pos[b * 3 + 2] - pos[a * 3 + 2];
+    const L = Math.hypot(dx, dy, dz);
+    if (L < 1e-7) continue;
+    const wa = invMass[a], wb = invMass[b], ws = wa + wb;
+    if (ws < 1e-9) continue;
+    const diff = (L - d[2]) / L * d[3] / ws;
+    pos[a * 3] += dx * diff * wa; pos[a * 3 + 1] += dy * diff * wa; pos[a * 3 + 2] += dz * diff * wa;
+    pos[b * 3] -= dx * diff * wb; pos[b * 3 + 1] -= dy * diff * wb; pos[b * 3 + 2] -= dz * diff * wb;
+  }
+}
+
+// 捏合/戳刺
+const grab = { active: false, idx: -1, target: [0, 0, 0], local: [0, 0, 0], strength: 0 };
+const poke = { t: -1, idx: -1, dir: [0, 0, 0] };
+
+function collide() {
+  let hit = false;
+  for (let n = 0; n < P; n++) {
+    if (pos[n * 3 + 1] < FLOOR_Y) {
+      pos[n * 3 + 1] = FLOOR_Y;
+      if (vel[n * 3 + 1] < 0) { vel[n * 3 + 1] *= -0.42; hit = true; }
+      const f = 0.86;
+      vel[n * 3] *= f; vel[n * 3 + 2] *= f;
+    }
+    if (pos[n * 3] > 4.2) { pos[n * 3] = 4.2; if (vel[n * 3] > 0) vel[n * 3] *= -0.5; }
+    if (pos[n * 3] < -4.2) { pos[n * 3] = -4.2; if (vel[n * 3] < 0) vel[n * 3] *= -0.5; }
+    if (pos[n * 3 + 2] > 3.2) { pos[n * 3 + 2] = 3.2; if (vel[n * 3 + 2] > 0) vel[n * 3 + 2] *= -0.5; }
+    if (pos[n * 3 + 2] < -3.2) { pos[n * 3 + 2] = -3.2; if (vel[n * 3 + 2] < 0) vel[n * 3 + 2] *= -0.5; }
+  }
+  return hit;
+}
+
+let simTime = 0, restCounter = 0, awake = true;
+function step(h) {
+  simTime += h;
+  for (let n = 0; n < P; n++) {
+    if (invMass[n] <= 0) continue;
+    vel[n * 3 + 1] += GRAV * h;
+    const d = Math.pow(0.992, h * 60);
+    vel[n * 3] *= d; vel[n * 3 + 1] *= d; vel[n * 3 + 2] *= d;
+    pos[n * 3] += vel[n * 3] * h;
+    pos[n * 3 + 1] += vel[n * 3 + 1] * h;
+    pos[n * 3 + 2] += vel[n * 3 + 2] * h;
+  }
+  if (grab.active && grab.idx >= 0) {
+    const n = grab.idx;
+    const k = 0.35;
+    pos[n * 3] += (grab.target[0] - pos[n * 3]) * k;
+    pos[n * 3 + 1] += (grab.target[1] - pos[n * 3 + 1]) * k;
+    pos[n * 3 + 2] += (grab.target[2] - pos[n * 3 + 2]) * k;
+  }
+  if (poke.t >= 0) {
+    poke.t -= h;
+    const n = poke.idx, a = Math.max(0, poke.t / 0.22) * 0.6;
+    pos[n * 3] -= poke.dir[0] * a * 0.25;
+    pos[n * 3 + 1] -= poke.dir[1] * a * 0.25;
+    pos[n * 3 + 2] -= poke.dir[2] * a * 0.25;
+    for (let q = 0; q < P; q++) {
+      const dx = pos[q * 3] - pos[n * 3], dy = pos[q * 3 + 1] - pos[n * 3 + 1], dz = pos[q * 3 + 2] - pos[n * 3 + 2];
+      const r = Math.hypot(dx, dy, dz);
+      if (r < 0.9) { const f = (1 - r / 0.9) * a * 0.22; pos[q * 3] -= poke.dir[0] * f; pos[q * 3 + 1] -= poke.dir[1] * f; pos[q * 3 + 2] -= poke.dir[2] * f; }
+    }
+    if (poke.t < 0) poke.t = -1;
+  }
+  shapeMatch(0.16);
+  solveDist();
+  shapeMatch(0.05);
+  const hit = collide();
+  const VMAX = 26;
+  for (let n = 0; n < P; n++) {
+    // 速度回写（带限幅，防止拖拽后炸开）
+    const px = pos[n * 3], py = pos[n * 3 + 1], pz = pos[n * 3 + 2];
+    let vx = (px - pxPrev[n * 3]) / h, vy = (py - pxPrev[n * 3 + 1]) / h, vz = (pz - pxPrev[n * 3 + 2]) / h;
+    const sp = Math.hypot(vx, vy, vz);
+    if (sp > VMAX) { const k2 = VMAX / sp; vx *= k2; vy *= k2; vz *= k2; }
+    vel[n * 3] = vx; vel[n * 3 + 1] = vy; vel[n * 3 + 2] = vz;
+    pxPrev[n * 3] = px; pxPrev[n * 3 + 1] = py; pxPrev[n * 3 + 2] = pz;
+  }
+  if (hit) { shapeMatch(0.5); }
+  let e = 0;
+  for (let n = 0; n < P * 3; n++) e += vel[n] * vel[n];
+  e = Math.sqrt(e / P);
+  if (e < 0.12 && !grab.active) { restCounter++; if (restCounter > 40) awake = false; } else { restCounter = 0; awake = true; }
+}
+const pxPrev = new Float32Array(P * 3);
+
+function resetDice(vx, vy, vz, spin) {
+  for (let n = 0; n < P; n++) {
+    pos[n * 3] = rest[n * 3]; pos[n * 3 + 1] = rest[n * 3 + 1] + 2.6; pos[n * 3 + 2] = rest[n * 3 + 2];
+    vel[n * 3] = vx; vel[n * 3 + 1] = vy; vel[n * 3 + 2] = vz;
+  }
+  // 随机初始朝向
+  const a = Math.random() * 6.283, b = Math.random() * 6.283, c = Math.random() * 6.283;
+  R.set(rotY(a)); mul3(R, rotX(b)); mul3(R, rotY(c));
+  const sx = spin || 0;
+  for (let n = 0; n < P; n++) {
+    const x = pos[n * 3], y = pos[n * 3 + 1] - 2.6, z = pos[n * 3 + 2];
+    const cx2 = x * R[0] + y * R[1] + z * R[2], cy2 = x * R[3] + y * R[4] + z * R[5], cz2 = x * R[6] + y * R[7] + z * R[8];
+    pos[n * 3] = cx2; pos[n * 3 + 1] = cy2 + 2.6; pos[n * 3 + 2] = cz2;
+    // 切向速度 = spin × r
+    vel[n * 3] += -sx * (pos[n * 3 + 1] - 2.6) + sx * 0.3 * pos[n * 3 + 2];
+    vel[n * 3 + 2] += sx * pos[n * 3];
+    vel[n * 3 + 1] += sx * 0.4 * pos[n * 3];
+  }
+  pxPrev.set(pos);
+  restCounter = 0; awake = true;
+}
+function rotX(a) { const c = Math.cos(a), s = Math.sin(a); return [1, 0, 0, 0, c, -s, 0, s, c]; }
+function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c, 0, s, 0, 1, 0, -s, 0, c]; }
+function mul3(A, B) {
+  const o = new Float32Array(9);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+  A.set(o);
+}
+
+// ---------------------------------------------------------------- 渲染网格：体素外壳 → 圆润立方体
+// 用「圆角立方体」SDF 采样：每个体素角点 = 质点位置，三线性插值得到细分顶点
+const VN = VOX + 1;                        // 每边顶点数
+const NUMV = 6 * VOX * VOX * 6;             // 三角形顶点数
+const GRIDV = 6 * VN * VN;                  // 网格顶点数（每面独立一份）
+const gridPos = new Float32Array(GRIDV * 3);   // 归一化网格坐标 [-1,1]
+const gridAux = new Float32Array(GRIDV * 3);   // (faceId, fu, fv)
+const gridSurf = new Float32Array(GRIDV * 3);  // 变形后的位置
+const gridNor = new Float32Array(GRIDV * 3);   // 平滑法线
+const gridKeyOfTri = new Int32Array(NUMV);     // 三角形顶点 → 网格顶点 key
+// 六个面：固定轴 a、符号 s、u 轴、v 轴
+const FACES = [
+  { a: 0, s: 1, u: 2, v: 1 }, { a: 0, s: -1, u: 2, v: 1 },
+  { a: 1, s: 1, u: 0, v: 2 }, { a: 1, s: -1, u: 0, v: 2 },
+  { a: 2, s: 1, u: 0, v: 1 }, { a: 2, s: -1, u: 0, v: 1 }
+];
+const keyOf = (f, iu, iv) => f * VN * VN + iv * VN + iu;
+(function buildMesh() {
+  let t = 0;
+  for (let f = 0; f < 6; f++) {
+    const F = FACES[f];
+    for (let iv = 0; iv < VN; iv++) for (let iu = 0; iu < VN; iu++) {
+      const k = keyOf(f, iu, iv);
+      const g = [0, 0, 0];
+      g[F.a] = F.s; g[F.u] = (iu / VOX) * 2 - 1; g[F.v] = (iv / VOX) * 2 - 1;
+      gridPos[k * 3] = g[0]; gridPos[k * 3 + 1] = g[1]; gridPos[k * 3 + 2] = g[2];
+      gridAux[k * 3] = f; gridAux[k * 3 + 1] = g[F.u]; gridAux[k * 3 + 2] = g[F.v];
+    }
+    for (let iv = 0; iv < VOX; iv++) for (let iu = 0; iu < VOX; iu++) {
+      const quad = [[iu, iv], [iu + 1, iv], [iu + 1, iv + 1], [iu, iv + 1]];
+      const order = F.s > 0 ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2];
+      for (const o of order) gridKeyOfTri[t++] = keyOf(f, quad[o][0], quad[o][1]);
+    }
+  }
+})();
+
+function triNormal(x0, y0, z0, x1, y1, z1, x2, y2, z2) {
+  const ax = x1 - x0, ay = y1 - y0, az = z1 - z0, bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+  return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+}
+
+// 表面位置/法线：把六个面的网格顶点三线性插值到质点，再做圆角化与平滑法线
+const ROUND = 0.30;                       // 圆角半径（归一化单位）
+const _tmp = [0, 0, 0], _pt = [0, 0, 0];
+function restRounding(gx, gy, gz, out) {
+  const b = 1 - ROUND;
+  const cx = Math.max(-b, Math.min(b, gx)), cy = Math.max(-b, Math.min(b, gy)), cz = Math.max(-b, Math.min(b, gz));
+  const dx = gx - cx, dy = gy - cy, dz = gz - cz;
+  const l = Math.hypot(dx, dy, dz);
+  if (l < 1e-6) { out[0] = 0; out[1] = 0; out[2] = 0; return; }
+  const s = ROUND / l;
+  out[0] = cx + dx * s - gx; out[1] = cy + dy * s - gy; out[2] = cz + dz * s - gz;
+}
+function sampleFace(F, fu, fv, out) {
+  const pu = (fu * 0.5 + 0.5) * (N - 1), pv = (fv * 0.5 + 0.5) * (N - 1);
+  const i0 = Math.min(N - 2, Math.max(0, Math.floor(pu))), j0 = Math.min(N - 2, Math.max(0, Math.floor(pv)));
+  const s = pu - i0, t = pv - j0;
+  const fixed = F.s > 0 ? N - 1 : 0;
+  const g = [0, 0, 0];
+  const idx = (ii, jj) => { g[F.a] = fixed; g[F.u] = ii; g[F.v] = jj; return pidx(g[0], g[1], g[2]); };
+  const a = idx(i0, j0), b = idx(i0 + 1, j0), c = idx(i0, j0 + 1), d = idx(i0 + 1, j0 + 1);
+  for (let q = 0; q < 3; q++) {
+    const A = pos[a * 3 + q], B = pos[b * 3 + q], C = pos[c * 3 + q], D = pos[d * 3 + q];
+    out[q] = (A * (1 - s) + B * s) * (1 - t) + (C * (1 - s) + D * s) * t;
+  }
+}
+function deformMesh() {
+  // 1) 基础位置 + 圆角收缩（收缩量按最佳刚体朝向 R 搬到世界坐标）
+  for (let f = 0; f < 6; f++) {
+    const F = FACES[f];
+    for (let iv = 0; iv < VN; iv++) for (let iu = 0; iu < VN; iu++) {
+      const k = keyOf(f, iu, iv);
+      const fu = gridAux[k * 3 + 1], fv = gridAux[k * 3 + 2];
+      sampleFace(F, fu, fv, _pt);
+      restRounding(gridPos[k * 3], gridPos[k * 3 + 1], gridPos[k * 3 + 2], _tmp);
+      gridSurf[k * 3] = _pt[0] + (R[0] * _tmp[0] + R[1] * _tmp[1] + R[2] * _tmp[2]) * HS;
+      gridSurf[k * 3 + 1] = _pt[1] + (R[3] * _tmp[0] + R[4] * _tmp[1] + R[5] * _tmp[2]) * HS;
+      gridSurf[k * 3 + 2] = _pt[2] + (R[6] * _tmp[0] + R[7] * _tmp[1] + R[8] * _tmp[2]) * HS;
+    }
+  }
+  // 2) 面法线累加 → 平滑法线
+  gridNor.fill(0);
+  for (let t = 0; t < NUMV; t += 3) {
+    const k0 = gridKeyOfTri[t], k1 = gridKeyOfTri[t + 1], k2 = gridKeyOfTri[t + 2];
+    const n = triNormal(
+      gridSurf[k0 * 3], gridSurf[k0 * 3 + 1], gridSurf[k0 * 3 + 2],
+      gridSurf[k1 * 3], gridSurf[k1 * 3 + 1], gridSurf[k1 * 3 + 2],
+      gridSurf[k2 * 3], gridSurf[k2 * 3 + 1], gridSurf[k2 * 3 + 2]);
+    gridNor[k0 * 3] += n[0]; gridNor[k0 * 3 + 1] += n[1]; gridNor[k0 * 3 + 2] += n[2];
+    gridNor[k1 * 3] += n[0]; gridNor[k1 * 3 + 1] += n[1]; gridNor[k1 * 3 + 2] += n[2];
+    gridNor[k2 * 3] += n[0]; gridNor[k2 * 3 + 1] += n[1]; gridNor[k2 * 3 + 2] += n[2];
+  }
+  // 3) 朝外校正 + 归一化
+  const c = center();
+  for (let k = 0; k < GRIDV; k++) {
+    let nx = gridNor[k * 3], ny = gridNor[k * 3 + 1], nz = gridNor[k * 3 + 2];
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    const ox = gridSurf[k * 3] - c[0], oy = gridSurf[k * 3 + 1] - c[1], oz = gridSurf[k * 3 + 2] - c[2];
+    if (nx * ox + ny * oy + nz * oz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    gridNor[k * 3] = nx; gridNor[k * 3 + 1] = ny; gridNor[k * 3 + 2] = nz;
+  }
+}
+function center() {
+  let x = 0, y = 0, z = 0;
+  for (let n = 0; n < P; n++) { x += pos[n * 3]; y += pos[n * 3 + 1]; z += pos[n * 3 + 2]; }
+  return [x / P, y / P, z / P];
+}
+
+// 点数 UV：faceId → 点数（1-6），标准骰子对面和为 7
+const FACE_VALUE = [3, 4, 1, 6, 2, 5];
+function pipSDF(fu, fv, val) {
+  // 返回到最近点圆的距离（负=在点内），单位：面 UV 的 [-1,1]
+  const P2 = [];
+  const c = 0.46, o = 0.0;
+  if (val === 1) P2.push([0, 0]);
+  else if (val === 2) P2.push([-c, -c], [c, c]);
+  else if (val === 3) P2.push([-c, -c], [0, 0], [c, c]);
+  else if (val === 4) P2.push([-c, -c], [c, -c], [-c, c], [c, c]);
+  else if (val === 5) P2.push([-c, -c], [c, -c], [0, 0], [-c, c], [c, c]);
+  else P2.push([-c, -c], [c, -c], [-c, 0], [c, 0], [-c, c], [c, c]);
+  let best = 9;
+  for (const p of P2) { const d = Math.hypot(fu - p[0], fv - p[1]); if (d < best) best = d; }
+  const rad = val === 1 ? 0.30 : 0.20;
+  return best - rad;
+}
+
+// ---------------------------------------------------------------- 交互
+let cv = document.getElementById('cv');   // 降级时若画布已被 WebGPU 上下文占用，会换成新画布
+const modeEl = document.getElementById('mode');
+const pipsEl = document.getElementById('pips');
+const statEl = document.getElementById('stat');
+const errEl = document.getElementById('err');
+
+let view = m4ident(), proj = m4ident(), viewProj = m4ident();
+const eye = [0.0, 3.9, 5.0], at = [0.0, 0.45, 0.0];
+function updateCamera() {
+  const w = cv.clientWidth || 1, h = cv.clientHeight || 1;
+  proj = m4persp(38 * Math.PI / 180, w / h, 0.1, 60);
+  view = m4look(eye, at, [0, 1, 0]);
+  viewProj = m4mul(proj, view);
+}
+function rayFromScreen(px, py) {
+  const w = cv.clientWidth || 1, h = cv.clientHeight || 1;
+  const ndc = [(px / w) * 2 - 1, 1 - (py / h) * 2];
+  const inv = m4inv(viewProj);
+  const un = (x, y, z) => {
+    const o = [0, 0, 0, 0];
+    for (let r = 0; r < 4; r++) o[r] = inv[r] * x + inv[4 + r] * y + inv[8 + r] * z + inv[12 + r];
+    return [o[0] / o[3], o[1] / o[3], o[2] / o[3]];
+  };
+  const a = un(ndc[0], ndc[1], 0), b = un(ndc[0], ndc[1], 1);
+  return { o: a, d: v3norm(v3sub(b, a)) };
+}
+function pickParticle(px, py) {
+  const { o, d } = rayFromScreen(px, py);
+  let best = -1, bt = 1e9;
+  const c = center();
+  // 先与包围球求交，再挑最近的质点
+  const oc = v3sub(o, c);
+  const b = oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2];
+  const cc = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - 1.6 * 1.6;
+  const disc = b * b - cc;
+  if (disc < 0) return -1;
+  let t = -b - Math.sqrt(disc);
+  if (t < 0) t = -b + Math.sqrt(disc);
+  if (t < 0) return -1;
+  const hp = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+  let bd = 1e9;
+  for (let n = 0; n < P; n++) {
+    const q = [pos[n * 3], pos[n * 3 + 1], pos[n * 3 + 2]];
+    const dd = Math.hypot(q[0] - hp[0], q[1] - hp[1], q[2] - hp[2]);
+    if (dd < bd) { bd = dd; best = n; }
+  }
+  return best;
+}
+function dragPlanePoint(px, py, anchor, planeNormal) {
+  const { o, d } = rayFromScreen(px, py);
+  const den = d[0] * planeNormal[0] + d[1] * planeNormal[1] + d[2] * planeNormal[2];
+  if (Math.abs(den) < 1e-6) return null;
+  const t = ((anchor[0] - o[0]) * planeNormal[0] + (anchor[1] - o[1]) * planeNormal[1] + (anchor[2] - o[2]) * planeNormal[2]) / den;
+  if (t < 0) return null;
+  return [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+}
+
+let ptr = { down: false, x: 0, y: 0, x0: 0, y0: 0, t0: 0, moved: 0, hist: [] };
+let grabPlaneN = [0, 0, 1];
+function onDown(e) {
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  const idx = pickParticle(x, y);
+  ptr.down = true; ptr.x = x; ptr.y = y; ptr.x0 = x; ptr.y0 = y; ptr.t0 = performance.now();
+  ptr.moved = 0; ptr.hist = [{ x, y, t: ptr.t0 }];
+  if (idx >= 0) {
+    grab.active = true; grab.idx = idx;
+    const p = [pos[idx * 3], pos[idx * 3 + 1], pos[idx * 3 + 2]];
+    const toEye = v3norm(v3sub(eye, p));
+    grabPlaneN = toEye;
+    grab.target = p.slice();
+    awake = true;
+  } else {
+    grab.active = false; grab.idx = -1;
+  }
+  cv.style.cursor = 'grabbing';
+}
+function onMove(e) {
+  if (!ptr.down) return;
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  ptr.moved += Math.hypot(x - ptr.x, y - ptr.y);
+  ptr.x = x; ptr.y = y;
+  const now = performance.now();
+  ptr.hist.push({ x, y, t: now });
+  while (ptr.hist.length > 6 && now - ptr.hist[0].t > 140) ptr.hist.shift();
+  if (grab.active && grab.idx >= 0) {
+    const p = [pos[grab.idx * 3], pos[grab.idx * 3 + 1], pos[grab.idx * 3 + 2]];
+    const q = dragPlanePoint(x, y, p, grabPlaneN);
+    if (q) {
+      // 限制不要穿到桌面以下
+      if (q[1] < FLOOR_Y + 0.05) q[1] = FLOOR_Y + 0.05;
+      grab.target = q;
+    }
+    awake = true;
+  }
+}
+function onUp(e) {
+  if (!ptr.down) return;
+  ptr.down = false;
+  cv.style.cursor = 'grab';
+  const now = performance.now();
+  const dt = now - ptr.t0;
+  if (grab.active && grab.idx >= 0) {
+    // 掷：把指针速度换算成世界速度
+    let vx = 0, vy = 0;
+    const h = ptr.hist;
+    if (h.length >= 2) {
+      const a = h[0], b = h[h.length - 1];
+      const dts = Math.max(16, b.t - a.t);
+      vx = (b.x - a.x) / dts * 1000; vy = (b.y - a.y) / dts * 1000;
+    }
+    const { o, d } = rayFromScreen(ptr.x, ptr.y);
+    const r0 = rayFromScreen(ptr.x0, ptr.y0);
+    const w = cv.clientWidth || 1, h2 = cv.clientHeight || 1;
+    const px2w = 10.5 / Math.min(w, h2);
+    const world = [(d[0] - r0.d[0]) * 0 + vx * px2w * 0.9, -vy * px2w * 0.9, 0];
+    // 速度方向主要在屏幕平面：右 = 相机 right，上 = 相机 up
+    const fwd = v3norm(v3sub(at, eye));
+    const right = v3norm(v3cross(fwd, [0, 1, 0]));
+    const up = v3norm(v3cross(right, fwd));
+    const sp = Math.min(13, Math.hypot(vx, vy) * px2w);
+    const sgn = vx >= 0 ? 1 : -1;
+    const wv = [
+      right[0] * vx * px2w * 0.9 + up[0] * (-vy) * px2w * 0.9 - fwd[0] * 1.2,
+      right[1] * vx * px2w * 0.9 + up[1] * (-vy) * px2w * 0.9 + 1.0,
+      right[2] * vx * px2w * 0.9 + up[2] * (-vy) * px2w * 0.9 - fwd[2] * 1.2
+    ];
+    for (let n = 0; n < P; n++) {
+      vel[n * 3] += wv[0]; vel[n * 3 + 1] += wv[1]; vel[n * 3 + 2] += wv[2];
+      // 加一点旋转
+      const rx = pos[n * 3] - center()[0], ry = pos[n * 3 + 1] - center()[1], rz = pos[n * 3 + 2] - center()[2];
+      const w0 = sgn * Math.min(9, sp * 1.2);
+      vel[n * 3] += -w0 * ry * 0.5; vel[n * 3 + 2] += w0 * rx * 0.5;
+    }
+    grab.active = false; grab.idx = -1;
+    awake = true;
+  } else if (dt < 320 && ptr.moved < 8) {
+    // 戳：单击骰子
+    const r = cv.getBoundingClientRect();
+    const idx = pickParticle(ptr.x, ptr.y);
+    if (idx >= 0) {
+      const { o, d } = rayFromScreen(ptr.x, ptr.y);
+      poke.idx = idx; poke.dir = d.slice(); poke.t = 0.22;
+      const c = center();
+      for (let n = 0; n < P; n++) {
+        const rx = pos[n * 3] - c[0], ry = pos[n * 3 + 1] - c[1], rz = pos[n * 3 + 2] - c[2];
+        vel[n * 3] += d[0] * 2.4 - rz * 0.0; vel[n * 3 + 1] += d[1] * 2.4 + 1.2; vel[n * 3 + 2] += d[2] * 2.4 + rx * 0.0;
+      }
+      awake = true;
+    }
+  }
+}
+function bindInput() {
+  cv.addEventListener('pointerdown', e => { cv.setPointerCapture && cv.setPointerCapture(e.pointerId); onDown(e); });
+  cv.addEventListener('pointermove', onMove);
+  cv.addEventListener('pointerup', onUp);
+  cv.addEventListener('pointercancel', onUp);
+}
+bindInput();
+window.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); resetDice((Math.random() - 0.5) * 5, 0, (Math.random() - 0.5) * 3, 7); } });
+
+// ---------------------------------------------------------------- 点数判定
+function topFace() {
+  // 哪个面的法线在世界坐标最朝上
+  const axes = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  let best = 0, bv = -9;
+  for (let f = 0; f < 6; f++) {
+    const a = axes[f];
+    const wy = R[3] * a[0] + R[4] * a[1] + R[5] * a[2];
+    if (wy > bv) { bv = wy; best = f; }
+  }
+  return { face: best, value: FACE_VALUE[best], up: bv };
+}
+
+// ---------------------------------------------------------------- 着色器（两种后端共用同一套 GLSL 逻辑）
+const VS_GLSL = `
+uniform mat4 uVP;
+uniform vec3 uCorner[125];
+attribute vec3 aPos;
+attribute vec3 aNor;
+attribute vec3 aAux;
+varying vec3 vN;
+varying vec3 vP;
+varying vec3 vAux;
+void main(){
+  vN = aNor; vAux = aAux; vP = aPos;
+  gl_Position = uVP * vec4(aPos,1.0);
+}`;
+const FS_GLSL = `
+precision highp float;
+uniform vec3 uEye;
+uniform vec3 uCenter;
+uniform float uTime;
+varying vec3 vN;
+varying vec3 vP;
+varying vec3 vAux;
+float sdPip(vec2 p, float val){
+  float c = 0.46;
+  float rad = (val < 1.5) ? 0.30 : 0.20;
+  vec2 q = p;
+  float d = 9.0;
+  if(val < 1.5){ d = length(q); }
+  else if(val < 2.5){ d = min(length(q - vec2(-c,-c)), length(q - vec2(c,c))); }
+  else if(val < 3.5){ d = min(length(q - vec2(-c,-c)), min(length(q), length(q - vec2(c,c)))); }
+  else if(val < 4.5){ d = min(min(length(q - vec2(-c,-c)), length(q - vec2(c,-c))), min(length(q - vec2(-c,c)), length(q - vec2(c,c)))); }
+  else if(val < 5.5){ d = min(min(length(q - vec2(-c,-c)), length(q - vec2(c,-c))), min(min(length(q - vec2(-c,c)), length(q - vec2(c,c))), length(q))); }
+  else { d = min(min(length(q - vec2(-c,-c)), length(q - vec2(c,-c))), min(min(length(q - vec2(-c,c)), length(q - vec2(c,c))), min(length(q - vec2(-c,0.0)), length(q - vec2(c,0.0))))); }
+  return d - rad;
+}
+void main(){
+  vec3 N = normalize(vN);
+  vec3 V = normalize(uEye - vP);
+  float fid = floor(vAux.x + 0.5);
+  float fu = vAux.y, fv = vAux.z;
+  float val = 1.0;
+  if(fid < 0.5) val = 3.0; else if(fid < 1.5) val = 4.0; else if(fid < 2.5) val = 1.0;
+  else if(fid < 3.5) val = 6.0; else if(fid < 4.5) val = 2.0; else val = 5.0;
+  float d = sdPip(vec2(fu, fv), val);
+  // 边缘圆角：把方角挤出成圆润外观
+  float edge = max(abs(fu), abs(fv));
+  vec3 tint = mix(vec3(1.0,0.55,0.62), vec3(0.45,0.85,1.0), 0.5 + 0.5*sin(uTime*0.6 + fid*1.3));
+  vec3 base = mix(vec3(0.97, 0.95, 0.92), tint, 0.30);
+  vec3 pipc = vec3(0.10, 0.11, 0.16);
+  float m = 1.0 - smoothstep(-0.035, 0.035, d);
+  // 凹坑：点内法线向内偏
+  vec3 col = mix(base, pipc, m);
+  // 果冻半透明感：菲涅尔边缘提亮 + 内部透光
+  float fres = pow(1.0 - max(dot(N,V),0.0), 3.0);
+  vec3 L = normalize(vec3(0.45, 0.85, 0.35));
+  float diff = max(dot(N,L),0.0);
+  float sss = pow(max(dot(-L, N)*0.5+0.5,0.0), 2.0) * 0.35;
+  vec3 lit = col * (0.38 + 0.72*diff) + tint * (fres*0.55 + sss*0.35);
+  // 高光
+  vec3 H = normalize(L+V);
+  float spec = pow(max(dot(N,H),0.0), 48.0) * (1.0 - m*0.8);
+  lit += vec3(1.0)*spec*0.75;
+  // 圆角暗边
+  lit *= 1.0 - 0.18*smoothstep(0.82, 1.0, edge);
+  gl_FragColor = vec4(lit, 1.0);
+}`;
+const FLOOR_VS = `
+uniform mat4 uVP;
+attribute vec3 aPos;
+varying vec3 vP;
+void main(){ vP = aPos; gl_Position = uVP * vec4(aPos,1.0); }`;
+const FLOOR_FS = `
+precision highp float;
+uniform vec3 uEye;
+uniform vec3 uCenter;
+uniform float uTime;
+varying vec3 vP;
+void main(){
+  // 网格 + 软阴影（把骰子当椭球投在桌面上）
+  vec2 g = abs(fract(vP.xz*0.5) - 0.5);
+  float line = smoothstep(0.47, 0.5, max(g.x, g.y));
+  vec3 col = mix(vec3(0.085,0.09,0.12), vec3(0.14,0.15,0.20), line*0.6);
+  float fade = 1.0 - smoothstep(2.0, 9.0, length(vP.xz));
+  col *= 0.35 + 0.65*fade;
+  // 阴影：光源方向投到 y=0
+  vec3 L = normalize(vec3(0.45, 0.85, 0.35));
+  vec2 sp = uCenter.xz - L.xz * (uCenter.y / max(L.y, 0.2));
+  float r = length(vP.xz - sp);
+  float sh = (1.0 - smoothstep(0.15, 1.25, r)) * clamp(1.0 - uCenter.y*0.22, 0.0, 1.0);
+  float contact = (1.0 - smoothstep(0.0, 0.95, length(vP.xz - uCenter.xz))) * (1.0 - smoothstep(0.0, 1.2, uCenter.y));
+  col *= 1.0 - 0.72*sh;
+  col *= 1.0 - 0.45*contact;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// 桌面四边形
+const floorPos = new Float32Array([-12, 0, -12, 12, 0, -12, 12, 0, 12, -12, 0, -12, 12, 0, 12, -12, 0, 12]);
+
+// 顶点缓冲（每帧更新）：位置 + 法线 + aux
+const vbuf = new Float32Array(NUMV * 9);
+
+// ---------------------------------------------------------------- WebGL2 后端
+function startWebGL2() {
+  const gl = cv.getContext('webgl2', { antialias: true, alpha: false });
+  if (!gl) return false;
+  modeEl.textContent = 'WebGL2 兜底';
+  modeEl.className = 'gl';
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || '着色器编译失败');
+    return s;
+  }
+  function prog(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || '链接失败');
+    return p;
+  }
+  const pDice = prog('#version 300 es\n' + VS_GLSL.replace(/attribute/g, 'in').replace(/varying/g, 'out'), '#version 300 es\n' + FS_GLSL.replace(/varying/g, 'in').replace(/gl_FragColor/g, 'fragColor').replace('precision highp float;', 'precision highp float;\nout vec4 fragColor;'));
+  const pFloor = prog('#version 300 es\n' + FLOOR_VS.replace(/attribute/g, 'in').replace(/varying/g, 'out'), '#version 300 es\n' + FLOOR_FS.replace(/varying/g, 'in').replace(/gl_FragColor/g, 'fragColor').replace('precision highp float;', 'precision highp float;\nout vec4 fragColor;'));
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, vbuf.byteLength, gl.DYNAMIC_DRAW);
+  const locP = gl.getAttribLocation(pDice, 'aPos'), locN = gl.getAttribLocation(pDice, 'aNor'), locA = gl.getAttribLocation(pDice, 'aAux');
+  gl.enableVertexAttribArray(locP); gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 36, 0);
+  gl.enableVertexAttribArray(locN); gl.vertexAttribPointer(locN, 3, gl.FLOAT, false, 36, 12);
+  gl.enableVertexAttribArray(locA); gl.vertexAttribPointer(locA, 3, gl.FLOAT, false, 36, 24);
+  const fvao = gl.createVertexArray(); gl.bindVertexArray(fvao);
+  const fb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, fb);
+  gl.bufferData(gl.ARRAY_BUFFER, floorPos, gl.STATIC_DRAW);
+  const locF = gl.getAttribLocation(pFloor, 'aPos');
+  gl.enableVertexAttribArray(locF); gl.vertexAttribPointer(locF, 3, gl.FLOAT, false, 12, 0);
+  gl.bindVertexArray(null);
+
+  function draw() {
+    const w = cv.width, h = cv.height;
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.07, 0.075, 0.10, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+    const c = center();
+    gl.useProgram(pFloor);
+    gl.uniformMatrix4fv(gl.getUniformLocation(pFloor, 'uVP'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(pFloor, 'uEye'), eye);
+    gl.uniform3fv(gl.getUniformLocation(pFloor, 'uCenter'), c);
+    gl.uniform1f(gl.getUniformLocation(pFloor, 'uTime'), simTime);
+    gl.bindVertexArray(fvao); gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.useProgram(pDice);
+    gl.uniformMatrix4fv(gl.getUniformLocation(pDice, 'uVP'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(pDice, 'uEye'), eye);
+    gl.uniform3fv(gl.getUniformLocation(pDice, 'uCenter'), c);
+    gl.uniform1f(gl.getUniformLocation(pDice, 'uTime'), simTime);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, vbuf);
+    gl.drawArrays(gl.TRIANGLES, 0, NUMV);
+    gl.bindVertexArray(null);
+  }
+  return { draw, kind: 'gl' };
+}
+
+// ---------------------------------------------------------------- 原生 WebGPU 后端
+let gpuAborted = false;   // 探测超时或失败后置真：迟到的 WebGPU 流程不再碰画布
+async function startWebGPU() {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter || gpuAborted) return null;      // 拿不到适配器：不再往下走，交给调用方降级
+  const device = await adapter.requestDevice();
+  if (!device || gpuAborted) return null;
+  const ctx = cv.getContext('webgpu');
+  if (!ctx || gpuAborted) return null;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+  modeEl.textContent = '原生 WebGPU';
+  modeEl.className = 'gpu';
+
+  const mod = device.createShaderModule({ code: WGSL });
+  const pDice = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: mod, entryPoint: 'vsDice', buffers: [{ arrayStride: 36, attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },
+      { shaderLocation: 1, offset: 12, format: 'float32x3' },
+      { shaderLocation: 2, offset: 24, format: 'float32x3' }] }] },
+    fragment: { module: mod, entryPoint: 'fsDice', targets: [{ format }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }
+  });
+  const pFloor = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: mod, entryPoint: 'vsFloor', buffers: [{ arrayStride: 12, attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' }] }] },
+    fragment: { module: mod, entryPoint: 'fsFloor', targets: [{ format }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }
+  });
+  const vb = device.createBuffer({ size: vbuf.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const fb = device.createBuffer({ size: floorPos.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(fb, 0, floorPos);
+  const uDice = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const uFloor = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  let depth = null, depthW = 0, depthH = 0;
+  function ensureDepth() {
+    if (depth && depthW === cv.width && depthH === cv.height) return;
+    if (depth) depth.destroy();
+    depth = device.createTexture({ size: [cv.width, cv.height], format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    depthW = cv.width; depthH = cv.height;
+  }
+
+  function draw() {
+    ensureDepth();
+    const c = center();
+    const ub = new Float32Array(24);
+    ub.set(viewProj, 0); ub.set(eye, 16); ub.set(c, 20); ub[23] = simTime;
+    device.queue.writeBuffer(uDice, 0, ub);
+    device.queue.writeBuffer(uFloor, 0, ub);
+    device.queue.writeBuffer(vb, 0, vbuf);
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.07, g: 0.075, b: 0.10, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' }
+    });
+    pass.setPipeline(pFloor);
+    pass.setBindGroup(0, device.createBindGroup({ layout: pFloor.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uFloor } }] }));
+    pass.setVertexBuffer(0, fb);
+    pass.draw(6);
+    pass.setPipeline(pDice);
+    pass.setBindGroup(0, device.createBindGroup({ layout: pDice.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uDice } }] }));
+    pass.setVertexBuffer(0, vb);
+    pass.draw(NUMV);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  }
+  return { draw, kind: 'gpu', device };
+}
+
+const WGSL = `
+struct U { vp: mat4x4<f32>, eye: vec4<f32>, ctr: vec4<f32> };
+@group(0) @binding(0) var<uniform> u: U;
+struct DiceOut { @builtin(position) pos: vec4<f32>, @location(0) n: vec3<f32>, @location(1) p: vec3<f32>, @location(2) aux: vec3<f32> };
+@vertex fn vsDice(@location(0) aPos: vec3<f32>, @location(1) aNor: vec3<f32>, @location(2) aAux: vec3<f32>) -> DiceOut {
+  var o: DiceOut;
+  o.pos = u.vp * vec4<f32>(aPos, 1.0);
+  o.n = aNor; o.p = aPos; o.aux = aAux;
+  return o;
+}
+fn sdPip(p: vec2<f32>, val: f32) -> f32 {
+  let c = 0.46;
+  var rad = 0.20;
+  if (val < 1.5) { rad = 0.30; }
+  var d = 9.0;
+  if (val < 1.5) { d = length(p); }
+  else if (val < 2.5) { d = min(length(p - vec2<f32>(-c,-c)), length(p - vec2<f32>(c,c))); }
+  else if (val < 3.5) { d = min(length(p - vec2<f32>(-c,-c)), min(length(p), length(p - vec2<f32>(c,c)))); }
+  else if (val < 4.5) { d = min(min(length(p - vec2<f32>(-c,-c)), length(p - vec2<f32>(c,-c))), min(length(p - vec2<f32>(-c,c)), length(p - vec2<f32>(c,c)))); }
+  else if (val < 5.5) { d = min(min(length(p - vec2<f32>(-c,-c)), length(p - vec2<f32>(c,-c))), min(min(length(p - vec2<f32>(-c,c)), length(p - vec2<f32>(c,c))), length(p))); }
+  else { d = min(min(length(p - vec2<f32>(-c,-c)), length(p - vec2<f32>(c,-c))), min(min(length(p - vec2<f32>(-c,c)), length(p - vec2<f32>(c,c))), min(length(p - vec2<f32>(-c,0.0)), length(p - vec2<f32>(c,0.0))))); }
+  return d - rad;
+}
+@fragment fn fsDice(i: DiceOut) -> @location(0) vec4<f32> {
+  let N = normalize(i.n);
+  let V = normalize(u.eye.xyz - i.p);
+  let fid = floor(i.aux.x + 0.5);
+  let fu = i.aux.y; let fv = i.aux.z;
+  var val = 5.0;
+  if (fid < 0.5) { val = 3.0; } else if (fid < 1.5) { val = 4.0; } else if (fid < 2.5) { val = 1.0; }
+  else if (fid < 3.5) { val = 6.0; } else if (fid < 4.5) { val = 2.0; }
+  let d = sdPip(vec2<f32>(fu, fv), val);
+  let edge = max(abs(fu), abs(fv));
+  let tint = mix(vec3<f32>(1.0,0.55,0.62), vec3<f32>(0.45,0.85,1.0), 0.5 + 0.5*sin(u.ctr.w*0.6 + fid*1.3));
+  let base = mix(vec3<f32>(0.97, 0.95, 0.92), tint, 0.30);
+  let pipc = vec3<f32>(0.10, 0.11, 0.16);
+  let m = 1.0 - smoothstep(-0.035, 0.035, d);
+  var col = mix(base, pipc, m);
+  let fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+  let L = normalize(vec3<f32>(0.45, 0.85, 0.35));
+  let diff = max(dot(N, L), 0.0);
+  let sss = pow(max(dot(-L, N) * 0.5 + 0.5, 0.0), 2.0) * 0.35;
+  var lit = col * (0.38 + 0.72*diff) + tint * (fres*0.55 + sss*0.35);
+  let H = normalize(L + V);
+  let spec = pow(max(dot(N, H), 0.0), 48.0) * (1.0 - m*0.8);
+  lit = lit + vec3<f32>(spec*0.75);
+  lit = lit * (1.0 - 0.18*smoothstep(0.82, 1.0, edge));
+  return vec4<f32>(lit, 1.0);
+}
+struct FloorOut { @builtin(position) pos: vec4<f32>, @location(0) p: vec3<f32> };
+@vertex fn vsFloor(@location(0) aPos: vec3<f32>) -> FloorOut {
+  var o: FloorOut; o.pos = u.vp * vec4<f32>(aPos, 1.0); o.p = aPos; return o;
+}
+@fragment fn fsFloor(i: FloorOut) -> @location(0) vec4<f32> {
+  let g = abs(fract(i.p.xz*0.5) - 0.5);
+  let line = smoothstep(0.47, 0.5, max(g.x, g.y));
+  var col = mix(vec3<f32>(0.085,0.09,0.12), vec3<f32>(0.14,0.15,0.20), line*0.6);
+  let fade = 1.0 - smoothstep(2.0, 9.0, length(i.p.xz));
+  col = col * (0.35 + 0.65*fade);
+  let L = normalize(vec3<f32>(0.45, 0.85, 0.35));
+  let sp = u.ctr.xz - L.xz * (u.ctr.y / max(L.y, 0.2));
+  let r = length(i.p.xz - sp);
+  let sh = (1.0 - smoothstep(0.15, 1.25, r)) * clamp(1.0 - u.ctr.y*0.22, 0.0, 1.0);
+  let contact = (1.0 - smoothstep(0.0, 0.95, length(i.p.xz - u.ctr.xz))) * (1.0 - smoothstep(0.0, 1.2, u.ctr.y));
+  col = col * (1.0 - 0.72*sh);
+  col = col * (1.0 - 0.45*contact);
+  return vec4<f32>(col, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------- 主循环
+let backend = null;
+function fillVBO() {
+  deformMesh();
+  for (let t = 0; t < NUMV; t++) {
+    const k = gridKeyOfTri[t];
+    vbuf[t * 9] = gridSurf[k * 3]; vbuf[t * 9 + 1] = gridSurf[k * 3 + 1]; vbuf[t * 9 + 2] = gridSurf[k * 3 + 2];
+    vbuf[t * 9 + 3] = gridNor[k * 3]; vbuf[t * 9 + 4] = gridNor[k * 3 + 1]; vbuf[t * 9 + 5] = gridNor[k * 3 + 2];
+    vbuf[t * 9 + 6] = gridAux[k * 3]; vbuf[t * 9 + 7] = gridAux[k * 3 + 1]; vbuf[t * 9 + 8] = gridAux[k * 3 + 2];
+  }
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(2, Math.floor(cv.clientWidth * dpr)), h = Math.max(2, Math.floor(cv.clientHeight * dpr));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+}
+let last = performance.now(), acc = 0, fps = 0, frames = 0, fpsT = 0, frameNo = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  resize(); updateCamera();
+  // 物理：固定 1/120 秒步长，每帧最多 6 步 → 帧率上限约 60×(1/6)…
+  const h = 1 / 120;
+  let steps = Math.min(4, Math.max(1, Math.round(dt / h)));
+  if (!awake && !grab.active) steps = 0;
+  for (let s = 0; s < steps; s++) step(h);
+  fillVBO();
+  try { backend.draw(); } catch (err) { errEl.textContent = '渲染出错：' + err.message; }
+  if (frameNo === 3) {
+    const mn = [9, 9, 9], mx = [-9, -9, -9];
+    for (let k = 0; k < GRIDV; k++) for (let q = 0; q < 3; q++) { const v = gridSurf[k * 3 + q]; if (v < mn[q]) mn[q] = v; if (v > mx[q]) mx[q] = v; }
+    console.log('DBG surf', mn.join(','), mx.join(','), 'R', Array.from(R).map(x => x.toFixed(3)).join(','), 'ctr', center().join(','), 'p0', Array.from(pos.slice(0, 9)).join(','), 'p63', Array.from(pos.slice(189, 192)).join(','));
+  }
+  frameNo++; frames++; fpsT += dt;
+  if (fpsT > 0.5) { fps = frames / fpsT; frames = 0; fpsT = 0; }
+  const tf = topFace();
+  const settled = !awake && !grab.active;
+  pipsEl.textContent = settled ? ('🎲 ' + tf.value + ' 点') : '🎲 …';
+  statEl.textContent = (backend.kind === 'gpu' ? '原生 WebGPU' : 'WebGL2 兜底') + ' · ' + fps.toFixed(0) + ' fps · 质点 ' + P + ' · 约束 ' + dist.length;
+  requestAnimationFrame(frame);
+}
+
+function boot() {
+  resize(); updateCamera();
+  resetDice(1.5, 0, -1.0, 7);
+  fillVBO();
+  const fail = msg => { errEl.textContent = msg; };
+  let started = false;
+  const goGL = reason => {
+    if (started) return;
+    started = true;
+    gpuAborted = true;                          // 降级后不再允许 WebGPU 路径触碰画布
+    let b = null, lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { b = startWebGL2(); } catch (e) { lastErr = e; b = null; }
+      if (b) break;
+      if (attempt === 0 && navigator.gpu) {
+        // 画布可能已被 WebGPU 上下文占用，这种画布拿不到 WebGL2：换一块新画布再试
+        const old = cv, nc = document.createElement('canvas');
+        nc.id = 'cv';
+        old.parentNode.replaceChild(nc, old);
+        cv = nc;
+        bindInput();
+        resize(); updateCamera();
+      }
+    }
+    if (!b) {
+      fail(lastErr ? 'WebGL2 初始化失败：' + lastErr.message : '本机既没有 WebGPU 也没有 WebGL2，无法渲染。');
+      return;
+    }
+    modeEl.textContent = 'WebGL2 兜底' + (reason ? '（' + reason + '）' : '');
+    backend = b; requestAnimationFrame(frame);
+  };
+  // WebGPU 探测带 2000 毫秒超时：无真实 GPU 的环境里 requestAdapter() 可能永远挂起
+  const GPU_PROBE_TIMEOUT_MS = 2000;
+  async function probeGPU() {
+    let timer = 0;
+    try {
+      return await Promise.race([
+        startWebGPU(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('GPU_PROBE_TIMEOUT')), GPU_PROBE_TIMEOUT_MS);
+        })
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+  if (navigator.gpu) {
+    probeGPU().then(b => {
+      if (b) { if (!started) { started = true; backend = b; requestAnimationFrame(frame); } }
+      else goGL('未取得 WebGPU 适配器');
+    }).catch(e => {
+      goGL(e && e.message === 'GPU_PROBE_TIMEOUT' ? 'WebGPU 探测超时' : 'WebGPU 初始化失败');
+    });
+  } else goGL('浏览器未提供 WebGPU');
+}
+boot();
+})();
+</script>
+</body>
+</html>
