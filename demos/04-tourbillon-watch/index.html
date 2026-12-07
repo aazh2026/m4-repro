@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>案例04 · 陀飞轮机芯微距 · WebGL2</title>
+<style>
+  html,body{margin:0;height:100%;background:#07060a;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;left:14px;bottom:12px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;
+       color:rgba(255,236,205,.72);letter-spacing:.04em;text-shadow:0 1px 3px #000;pointer-events:none;white-space:pre}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">案例04 · WebGL2 · …</div>
+<script>
+"use strict";
+// ============================================================
+// 案例04 陀飞轮机械表机芯微距 —— 原生 WebGL2，零依赖，全程序化
+// ============================================================
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {antialias:true, alpha:false, powerPreference:'high-performance'});
+const HUD = document.getElementById('hud');
+if(!gl){ HUD.textContent = 'WebGL2 不可用'; throw new Error('no webgl2'); }
+
+// ---------- 线性代数 ----------
+const M4 = {
+  ident(){ const m=new Float32Array(16); m[0]=m[5]=m[10]=m[15]=1; return m; },
+  mul(a,b){ const o=new Float32Array(16);
+    for(let c=0;c<4;c++)for(let r=0;r<4;r++){ let s=0; for(let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k]; o[c*4+r]=s; }
+    return o; },
+  persp(fovy,asp,n,f){ const t=1/Math.tan(fovy/2), o=new Float32Array(16);
+    o[0]=t/asp; o[5]=t; o[10]=(f+n)/(n-f); o[11]=-1; o[14]=2*f*n/(n-f); return o; },
+  look(e,c,u){ const f=v3norm(v3sub(c,e)), s=v3norm(v3cross(f,u)), up=v3cross(s,f);
+    const o=new Float32Array(16);
+    o[0]=s[0];o[4]=s[1];o[8]=s[2]; o[1]=up[0];o[5]=up[1];o[9]=up[2];
+    o[2]=-f[0];o[6]=-f[1];o[10]=-f[2];
+    o[12]=-v3dot(s,e);o[13]=-v3dot(up,e);o[14]=v3dot(f,e);o[15]=1; return o; },
+  trs(tx,ty,tz,rx,ry,rz,sc){ // T * Rz * Ry * Rx * S
+    const cx=Math.cos(rx),sx=Math.sin(rx),cy=Math.cos(ry),sy=Math.sin(ry),cz=Math.cos(rz),sz=Math.sin(rz);
+    const m=new Float32Array(16);
+    m[0]=(cz*cy)*sc; m[1]=(sz*cy)*sc; m[2]=(-sy)*sc;
+    m[4]=(cz*sy*sx-sz*cx)*sc; m[5]=(sz*sy*sx+cz*cx)*sc; m[6]=(cy*sx)*sc;
+    m[8]=(cz*sy*cx+sz*sx)*sc; m[9]=(sz*sy*cx-cz*sx)*sc; m[10]=(cy*cx)*sc;
+    m[12]=tx;m[13]=ty;m[14]=tz;m[15]=1; return m; },
+};
+const v3sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const v3cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const v3dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const v3norm=a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return [a[0]/l,a[1]/l,a[2]/l];};
+
+// ---------- 网格构造 ----------
+class MB{ // mesh builder: 交错 pos3/nrm3/uv2(+uv2)=10 floats
+  constructor(){ this.d=[]; this.n=0; }
+  v(x,y,z,nx,ny,nz,u,v){ this.d.push(x,y,z,nx,ny,nz,u,v); this.n++; }
+  tri(a,b,c){ for(const i of [a,b,c]) this.v(...this.P[i],...this.N[i],...this.UV[i]); }
+  quad(a,b,c,d){ this.tri(a,b,c); this.tri(a,c,d); }
+  // 顶点数组 + 平滑法线数组 -> 写入
+  push(p,n,uv){ this.P=p; this.N=n; this.UV=uv||p.map(()=>[0,0]); }
+  // 挤出：2D 轮廓(逆时针) 沿 Z 成柱体，z0..z1；顶/底面扇形三角化(凸或星形)
+  extrude(pts,z0,z1,chamfer,opt){ // chamfer: 倒角宽度
+    opt=opt||{}; const n=pts.length, ch=chamfer||0, capN=opt.capNormal||[0,0,1];
+    const ring=(z,inset)=>{ // inset>0 向内缩
+      const o=[];
+      for(let i=0;i<n;i++){ const p=pts[i], a=pts[(i+n-1)%n], b=pts[(i+1)%n];
+        const e1=v3norm([p[0]-a[0],p[1]-a[1],0]), e2=v3norm([b[0]-p[0],b[1]-p[1],0]);
+        const nx=e1[1]+e2[1], ny=-(e1[0]+e2[0]), l=Math.hypot(nx,ny)||1; // 外法线
+        o.push([p[0]-nx/l*inset, p[1]-ny/l*inset, z]); }
+      return o; };
+    const r0=ring(z0,ch), r1=ring(z1,ch), m0=ring(z0,0), m1=ring(z1,0);
+    const nrm=pts.map((p,i)=>{ const a=pts[(i+n-1)%n], b=pts[(i+1)%n];
+      return v3norm([(b[1]-a[1]),-(b[0]-a[0]),0]); });
+    // 侧壁
+    for(let i=0;i<n;i++){ const j=(i+1)%n;
+      const nn=pts.length>60 ? nrm[i] : v3norm([nrm[i][0]+nrm[j][0],nrm[i][1]+nrm[j][1],0]);
+      this.push([m0[i],m0[j],m1[j],m1[i]],[[nn[0],nn[1],0],[nn[0],nn[1],0],[nn[0],nn[1],0],[nn[0],nn[1],0]]);
+      this.quad(0,1,2,3); }
+    // 倒角环
+    if(ch>0){ for(let i=0;i<n;i++){ const j=(i+1)%n;
+      const c1=v3norm([nrm[i][0],nrm[i][1],1]), c2=v3norm([nrm[j][0],nrm[j][1],1]);
+      this.push([m1[i],m1[j],r1[j],r1[i]],[c1,c1,c2,c2]); this.quad(0,1,2,3);
+      this.push([m0[j],m0[i],r0[i],r0[j]],[v3norm([nrm[j][0],nrm[j][1],-1]),v3norm([nrm[i][0],nrm[i][1],-1]),v3norm([nrm[i][0],nrm[i][1],-1]),v3norm([nrm[j][0],nrm[j][1],-1])]); this.quad(0,1,2,3); } }
+    // 顶/底盖（以质心扇形）
+    const cx=pts.reduce((s,p)=>s+p[0],0)/n, cy=pts.reduce((s,p)=>s+p[1],0)/n;
+    const up=[...r1,[cx,cy,z1]], dn=[...r0,[cx,cy,z0]];
+    for(let i=0;i<n;i++){ const j=(i+1)%n;
+      this.push([up[n],up[i],up[j]],[[0,0,1],[0,0,1],[0,0,1]]); this.tri(0,1,2);
+      this.push([dn[n],dn[j],dn[i]],[[0,0,-1],[0,0,-1],[0,0,-1]]); this.tri(0,1,2); }
+  }
+  // 圆环（摆轮轮缘 / 螺丝头）
+  torus(R,r,seg,ts,z){ const P=[],N=[],UV=[],idx=[];
+    for(let i=0;i<=seg;i++){ const a=i/seg*Math.PI*2, ca=Math.cos(a), sa=Math.sin(a);
+      for(let j=0;j<=ts;j++){ const b=j/ts*Math.PI*2, cb=Math.cos(b), sb=Math.sin(b);
+        P.push([(R+r*cb)*ca,(R+r*cb)*sa,z+r*sb]); N.push([cb*ca,cb*sa,sb]); UV.push([i/seg,j/ts]); } }
+    for(let i=0;i<seg;i++)for(let j=0;j<ts;j++){ const a=i*(ts+1)+j,b=a+ts+1;
+      idx.push(a,b,a+1, b,b+1,a+1); }
+    this.P=P;this.N=N;this.UV=UV; for(let k=0;k<idx.length;k+=3) this.tri(idx[k],idx[k+1],idx[k+2]); }
+  // 圆盘/圆柱
+  cyl(r,z0,z1,seg,ch){ const pts=[]; for(let i=0;i<seg;i++){ const a=i/seg*Math.PI*2; pts.push([Math.cos(a)*r,Math.sin(a)*r]); } this.extrude(pts,z0,z1,ch); }
+  // 车削体（回转面）：profile = [[r,z],...] 自下而上
+  lathe(prof,seg){ const P=[],N=[],UV=[],idx=[];
+    for(let i=0;i<=seg;i++){ const a=i/seg*Math.PI*2, ca=Math.cos(a), sa=Math.sin(a);
+      for(let j=0;j<prof.length;j++){ const pr=prof[j], pa=prof[Math.max(0,j-1)], pb=prof[Math.min(prof.length-1,j+1)];
+        const dr=pb[0]-pa[0], dz=pb[1]-pa[1], l=Math.hypot(dr,dz)||1, nr=dz/l, nz=-dr/l;
+        P.push([pr[0]*ca,pr[0]*sa,pr[1]]); N.push([nr*ca,nr*sa,nz]); UV.push([i/seg,j/(prof.length-1)]); } }
+    for(let i=0;i<seg;i++)for(let j=0;j<prof.length-1;j++){ const a=i*prof.length+j,b=a+prof.length;
+      idx.push(a,b,a+1, b,b+1,a+1); }
+    this.P=P;this.N=N;this.UV=UV; for(let k=0;k<idx.length;k+=3) this.tri(idx[k],idx[k+1],idx[k+2]); }
+  // 螺旋带（游丝）：Archimedean 螺旋，k 控制收放
+  buildSpiral(){ // 单独生成，稍后动态重写
+  }
+  tube(path,rad,seg){ const P=[],N=[],UV=[],idx=[]; const m=path.length;
+    for(let i=0;i<m;i++){ const p=path[i], a=path[Math.max(0,i-1)], b=path[Math.min(m-1,i+1)];
+      const t=v3norm(v3sub(b,a)); const up=Math.abs(t[2])<0.9?[0,0,1]:[1,0,0];
+      const s=v3norm(v3cross(t,up)), u=v3cross(s,t);
+      for(let j=0;j<=seg;j++){ const ang=j/seg*Math.PI*2, c=Math.cos(ang), sn=Math.sin(ang);
+        const nx=s[0]*c+u[0]*sn, ny=s[1]*c+u[1]*sn, nz=s[2]*c+u[2]*sn;
+        P.push([p[0]+nx*rad,p[1]+ny*rad,p[2]+nz*rad]); N.push([nx,ny,nz]); UV.push([i/m,j/seg]); } }
+    for(let i=0;i<m-1;i++)for(let j=0;j<seg;j++){ const a=i*(seg+1)+j,b=a+seg+1;
+      idx.push(a,b,a+1, b,b+1,a+1); }
+    this.P=P;this.N=N;this.UV=UV; for(let k=0;k<idx.length;k+=3) this.tri(idx[k],idx[k+1],idx[k+2]); }
+  data(){ return new Float32Array(this.d); }
+}
+
+// ---------- 渐开线齿轮 ----------
+// 齿形：基圆 rb = m*z/2*cos(alpha)，渐开线 x = rb(cos t + t sin t), y = rb(sin t - t cos t)
+// 齿顶高 ha = 1.0*m，齿根高 hf = 1.25*m，齿厚半角 = pi/(2z) + inv(alpha) - inv(alpha_t) ...
+const INV = a => Math.tan(a) - a;           // 渐开线函数
+function gearOutline(z, mod, opts){ // 返回逆时针轮廓点
+  opts = opts||{};
+  const al = opts.alpha || 20*Math.PI/180;
+  const rp = mod*z/2, rb = rp*Math.cos(al), ra = rp + mod*(opts.ha||1.0), rf = Math.max(rp - mod*(opts.hf||1.25), rb*0.6);
+  const half = Math.PI/(2*z) + INV(al);       // 齿厚半角（在基圆上量）
+  const tmax = Math.sqrt(Math.max(0,(ra/rb)**2 - 1));
+  const tmin = Math.sqrt(Math.max(0,(rf/rb)**2 - 1));
+  const flank = opts.flank || 9, pts = [];
+  const cl = opts.phase || 0;
+  for(let k=0;k<z;k++){
+    const c = cl + k*2*Math.PI/z;
+    // 右齿面（角度递减方向为正？）按逆时针：先根 -> 齿顶 -> 另一侧根
+    const side = s => { const arr=[];
+      for(let i=0;i<=flank;i++){ const t = tmin + (tmax-tmin)*i/flank;
+        const r = rb*Math.sqrt(1+t*t), th = t - Math.atan(t);   // inv(t) = t - atan(t)
+        arr.push([r, s*(half - th)]); } return arr; };
+    const R = side(-1), L = side(+1); // R: 齿根->齿顶（负侧）, L: 齿顶->齿根（正侧）
+    const pts_k = [];
+    for(const p of R) pts_k.push([p[0]*Math.cos(c+p[1]), p[0]*Math.sin(c+p[1])]);
+    for(let i=L.length-1;i>=0;i--){ const p=L[i]; pts_k.push([p[0]*Math.cos(c+p[1]), p[0]*Math.sin(c+p[1])]); }
+    for(const p of pts_k) pts.push(p);
+  }
+  return {pts, rp, rb, ra, rf};
+}
+function gearMesh(z, mod, thick, opts){
+  opts=opts||{}; const mb=new MB();
+  const g = gearOutline(z, mod, opts);
+  // 齿圈（带轮辐镂空的齿轮用外圈+辐条+轮毂）
+  if(opts.spokes){
+    const rin = opts.rim || g.rf*0.78, hub = opts.hub || g.rf*0.28;
+    // 外圈：外轮廓 + 内圆（用 lathe 近似？直接桥接两个环）
+    const n=g.pts.length, inner=[];
+    for(let i=0;i<n;i++){ const a=Math.atan2(g.pts[i][1],g.pts[i][0]); inner.push([Math.cos(a)*rin, Math.sin(a)*rin]); }
+    ringExtrude(mb, g.pts, inner, 0, thick, opts.chamfer||mod*0.18);
+    // 辐条
+    const ns=opts.spokes, sw=opts.spokeW||mod*0.9;
+    for(let s=0;s<ns;s++){ const a=s/ns*Math.PI*2, ca=Math.cos(a), sa=Math.sin(a);
+      const w=sw/2, L=rin*1.02, l=hub*0.8;
+      const loc=[[l,-w],[L,-w],[L,w],[l,w]];
+      const pts=loc.map(p=>[p[0]*ca-p[1]*sa, p[0]*sa+p[1]*ca]);
+      mb.extrude(pts, 0, thick*0.82, opts.chamfer||mod*0.18); }
+    mb.cyl(hub, 0, thick*1.05, 24, mod*0.12);
+  } else {
+    mb.extrude(g.pts, 0, thick, opts.chamfer||mod*0.18);
+  }
+  // 轴
+  if(opts.arbor!==false){ const ar=opts.arbor||mod*0.55; mb.cyl(ar, -thick*0.3, thick*1.9, 18, mod*0.1); }
+  return mb;
+}
+// 环状挤出：外轮廓 A、内轮廓 B（点数相同，角度对齐）
+function ringExtrude(mb, A, B, z0, z1, ch){
+  const n=A.length, A1=A.map(p=>{const a=Math.atan2(p[1],p[0]);return [Math.cos(a)*Math.hypot(p[0],p[1]),Math.sin(a)*Math.hypot(p[0],p[1])];});
+  const ins=(P,ins)=>P.map((p,i)=>{ const a=P[(i+n-1)%n], b=P[(i+1)%n], e1=v3norm([p[0]-a[0],p[1]-a[1],0]), e2=v3norm([b[0]-p[0],b[1]-p[1],0]);
+    const nx=e1[1]+e2[1], ny=-(e1[0]+e2[0]), l=Math.hypot(nx,ny)||1; return [p[0]-nx/l*ins,p[1]-ny/l*ins]; });
+  const A0=ins(A,0), A0i=ins(A,ch), A1i=ins(A,ch);
+  const Bn=B.map(p=>p);
+  for(let i=0;i<n;i++){ const j=(i+1)%n;
+    // 外壁
+    const nn=v3norm([A[j][1]-A[i][1], -(A[j][0]-A[i][0]), 0]);
+    mb.push([[A0[i][0],A0[i][1],z0],[A0[j][0],A0[j][1],z0],[A0[j][0],A0[j][1],z1],[A0[i][0],A0[i][1],z1]],[nn,nn,nn,nn]); mb.quad(0,1,2,3);
+    // 内壁
+    const ni=[-nn[0],-nn[1],0];
+    mb.push([[B[i][0],B[i][1],z0],[B[i][0],B[i][1],z1],[B[j][0],B[j][1],z1],[B[j][0],B[j][1],z0]],[ni,ni,ni,ni]); mb.quad(0,1,2,3);
+    // 顶面
+    mb.push([[A1i[i][0],A1i[i][1],z1],[A1i[j][0],A1i[j][1],z1],[B[j][0],B[j][1],z1],[B[i][0],B[i][1],z1]],[[0,0,1],[0,0,1],[0,0,1],[0,0,1]]); mb.quad(0,1,2,3);
+    // 底面
+    mb.push([[A1i[i][0],A1i[i][1],z0],[B[i][0],B[i][1],z0],[B[j][0],B[j][1],z0],[A1i[j][0],A1i[j][1],z0]],[[0,0,-1],[0,0,-1],[0,0,-1],[0,0,-1]]); mb.quad(0,1,2,3);
+    // 倒角
+    if(ch>0){ const c1=v3norm([nn[0],nn[1],1]);
+      mb.push([[A0[i][0],A0[i][1],z1],[A0[j][0],A0[j][1],z1],[A1i[j][0],A1i[j][1],z1],[A1i[i][0],A1i[i][1],z1]],[c1,c1,c1,c1]); mb.quad(0,1,2,3);
+      const c2=v3norm([nn[0],nn[1],-1]);
+      mb.push([[A0[j][0],A0[j][1],z0],[A0[i][0],A0[i][1],z0],[A1i[i][0],A1i[i][1],z0],[A1i[j][0],A1i[j][1],z0]],[c2,c2,c2,c2]); mb.quad(0,1,2,3); }
+  }
+}
+
+// ---------- 材质 ----------
+// 每顶点材质属性用 uniform per-draw 传；这里定义材质表
+const MAT = {
+  brass:  {base:[0.92,0.71,0.36], spec:[1.00,0.86,0.55], rough:0.30, aniso:0.75, f0:0.95},
+  gold:   {base:[0.98,0.74,0.40], spec:[1.00,0.84,0.50], rough:0.22, aniso:0.55, f0:0.98},
+  rose:   {base:[0.96,0.60,0.48], spec:[1.00,0.72,0.60], rough:0.24, aniso:0.60, f0:0.96},
+  steel:  {base:[0.74,0.78,0.84], spec:[0.92,0.95,1.00], rough:0.18, aniso:0.85, f0:0.92},
+  blue:   {base:[0.16,0.30,0.78], spec:[0.45,0.62,1.00], rough:0.16, aniso:0.90, f0:0.88},
+  ruby:   {base:[0.85,0.06,0.14], spec:[1.00,0.35,0.45], rough:0.08, aniso:0.00, f0:0.55},
+  plate:  {base:[0.34,0.33,0.36], spec:[0.60,0.60,0.64], rough:0.42, aniso:0.95, f0:0.70},
+  hair:   {base:[0.30,0.55,0.95], spec:[0.70,0.86,1.00], rough:0.20, aniso:0.70, f0:0.90},
+  dark:   {base:[0.02,0.02,0.03], spec:[0.10,0.10,0.12], rough:0.60, aniso:0.00, f0:0.30},
+};
+
+// ---------- 着色器 ----------
+const VS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec2 aUV;
+uniform mat4 uVP, uM;
+uniform vec3 uCam;
+out vec3 vW, vN, vT; out vec2 vUV;
+void main(){
+  vec4 w = uM * vec4(aPos,1.0);
+  vW = w.xyz;
+  mat3 nm = mat3(uM);
+  vN = normalize(nm * aNrm);
+  vT = normalize(nm * vec3(-aUV.y, aUV.x, 0.0) + 1e-5);
+  vUV = aUV;
+  gl_Position = uVP * w;
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 vW, vN, vT; in vec2 vUV;
+uniform vec3 uCam, uBase, uSpec, uLight1, uLight2, uLight3;
+uniform float uRough, uAniso, uF0, uFocusDist, uDofK, uTime, uGlow;
+uniform vec3 uViewDir;
+out vec4 o;
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+vec3 env(vec3 r){ // 程序化棚拍环境：暖主光 + 冷补光 + 地平线
+  float up = r.z*0.5+0.5;
+  vec3 c = mix(vec3(0.020,0.016,0.014), vec3(0.085,0.070,0.062), smoothstep(0.0,1.0,up));
+  c += vec3(1.25,0.92,0.62) * pow(max(dot(r, normalize(uLight1)),0.0), 26.0);
+  c += vec3(0.30,0.42,0.70) * pow(max(dot(r, normalize(uLight2)),0.0), 14.0);
+  c += vec3(0.55,0.40,0.30) * pow(max(dot(r, normalize(uLight3)),0.0), 8.0);
+  float band = smoothstep(0.02,0.0,abs(r.z-0.12)) * 0.25;
+  return c + band*vec3(1.0,0.85,0.7);
+}
+void main(){
+  vec3 N = normalize(vN), V = normalize(uCam - vW);
+  vec3 T = normalize(vT - N*dot(vT,N) + 1e-5);
+  vec3 B = cross(N,T);
+  float NdV = max(dot(N,V), 0.0);
+  float fres = uF0 + (1.0-uF0)*pow(1.0-NdV, 5.0);
+  vec3 col = vec3(0.0);
+  vec3 L[3]; L[0]=normalize(uLight1); L[1]=normalize(uLight2); L[2]=normalize(uLight3);
+  vec3 Lc[3]; Lc[0]=vec3(1.35,1.02,0.70); Lc[1]=vec3(0.22,0.32,0.52); Lc[2]=vec3(0.45,0.33,0.26);
+  for(int i=0;i<3;i++){
+    vec3 H = normalize(L[i]+V);
+    float NdL = max(dot(N,L[i]),0.0), NdH = max(dot(N,H),0.0);
+    float TdH = dot(T,H), BdH = dot(B,H), VdH = max(dot(V,H),0.0);
+    float a = uRough*uRough;
+    float ax = max(a*(1.0+uAniso*3.0), 0.002), ay = max(a*(1.0-uAniso*0.7), 0.002);
+    float d = (TdH*TdH)/(ax*ax) + (BdH*BdH)/(ay*ay) + NdH*NdH;
+    float D = 1.0/(3.14159*ax*ay*d*d);
+    float vis = 0.25/(max(VdH*VdH,0.05) * (a + 0.5));   // 简化可见性项
+    float G = min(1.0, vis);
+    vec3 F = uSpec*uF0 + (vec3(1.0)-uSpec*uF0)*pow(1.0-VdH,5.0);
+    col += (uBase*0.06 + F*D*G*0.25) * Lc[i] * NdL;
+  }
+  // 环境反射
+  vec3 R = reflect(-V,N);
+  col += env(R) * fres * (1.0 - uRough*0.6);
+  col += uBase * 0.035;
+  col += uGlow * uBase;
+  // 景深：沿视线方向算离焦量（弥散圆），写进 alpha 供后处理做散景
+  float vd = dot(vW - uCam, uViewDir);
+  float coc = clamp(abs(vd - uFocusDist) * uDofK, 0.0, 1.0);
+  // ACES
+  col = (col*(2.51*col+0.03))/(col*(2.43*col+0.59)+0.14);
+  col = pow(clamp(col,0.0,1.0), vec3(1.0/2.2));
+  o = vec4(col, coc);
+}`;
+
+// 背景（全屏 quad，浅景深虚化 + 尘埃）
+const BVS = `#version 300 es
+layout(location=0) in vec2 aP; out vec2 vP;
+void main(){ vP=aP; gl_Position=vec4(aP,0.9999,1.0); }`;
+const BFS = `#version 300 es
+precision highp float;
+in vec2 vP; uniform float uTime, uAsp; out vec4 o;
+float h(vec2 p){ return fract(sin(dot(p,vec2(41.3,289.1)))*43758.5453); }
+float n2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+void main(){
+  vec2 p = vP*vec2(uAsp,1.0);
+  // 虚化光斑
+  vec3 col = vec3(0.012,0.010,0.012);
+  for(int i=0;i<14;i++){
+    float fi=float(i);
+    vec2 c = vec2(h(vec2(fi,1.7))*2.4-1.2, h(vec2(fi,9.1))*1.4-0.7) * vec2(uAsp,1.0)*0.75;
+    float r = 0.05 + 0.16*h(vec2(fi,4.2));
+    float d = length(p-c);
+    float disc = smoothstep(r, r*0.82, d);
+    vec3 tint = mix(vec3(1.0,0.72,0.42), vec3(0.55,0.70,1.0), h(vec2(fi,7.7)));
+    col += disc * tint * (0.035 + 0.05*h(vec2(fi,2.3))) * (0.75+0.25*sin(uTime*0.6+fi));
+  }
+  // 夹板暗纹
+  col += vec3(0.020,0.017,0.016) * n2(p*3.0+vec2(0.0,uTime*0.02));
+  // 暗角
+  col *= 1.0 - 0.55*dot(vP,vP)*0.6;
+  // 尘埃微粒
+  for(int i=0;i<24;i++){
+    float fi=float(i);
+    vec2 c = vec2(h(vec2(fi,3.1))*2.0-1.0, fract(h(vec2(fi,5.5)) + uTime*0.012*(0.4+h(vec2(fi,8.8)))))*vec2(uAsp,1.0);
+    float r = 0.0025 + 0.006*h(vec2(fi,6.6));
+    float d = length(p-c);
+    col += vec3(1.0,0.9,0.75) * smoothstep(r,0.0,d) * 0.10 * (0.5+0.5*sin(uTime*1.3+fi*2.1));
+  }
+  o = vec4(pow(clamp(col,0.0,1.0), vec3(1.0/2.2)), 1.0);
+}`;
+
+// 后处理：按 alpha 里的弥散圆做散景（浅景深）+ 轻微高光溢出
+const PFS = `#version 300 es
+precision highp float;
+in vec2 vP; uniform sampler2D uTex; uniform vec2 uPx; uniform float uMaxR; out vec4 o;
+void main(){
+  vec2 uv = vP*0.5+0.5;
+  vec4 c = texture(uTex, uv);
+  float coc = c.a;
+  vec3 sharp = c.rgb*c.rgb;
+  vec3 acc = vec3(0.0); float ws = 0.0;
+  for(int i=0;i<18;i++){
+    float fi = float(i);
+    float a = fi*2.39996323, r = sqrt((fi+0.5)/18.0);
+    vec2 off = vec2(cos(a),sin(a))*r*uMaxR*uPx*max(coc,0.08);
+    vec4 s = texture(uTex, uv+off);
+    float w = 0.12 + s.a*s.a;
+    acc += s.rgb*s.rgb*w; ws += w;
+  }
+  vec3 blur = acc/max(ws,1e-4);
+  float k = smoothstep(0.03, 0.50, coc);
+  vec3 col = mix(sharp, blur, k);
+  col += max(blur - 0.50, 0.0)*0.30;
+  o = vec4(sqrt(max(col,0.0)), 1.0);
+}`;
+
+// ---------- GL 辅助 ----------
+function compile(type, src){ const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)+"\n"+src); return s; }
+function program(vs, fs){ const p=gl.createProgram();
+  gl.attachShader(p,compile(gl.VERTEX_SHADER,vs)); gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p); if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; }
+function mesh(mb){ const vao=gl.createVertexArray(), buf=gl.createBuffer(); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf); gl.bufferData(gl.ARRAY_BUFFER,mb.data(),gl.STATIC_DRAW);
+  const S=32; gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,S,0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,S,12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2,2,gl.FLOAT,false,S,24);
+  gl.bindVertexArray(null); return {vao, count:mb.n, buf}; }
+
+const prog = program(VS,FS), bprog = program(BVS,BFS), pprog = program(BVS,PFS);
+const U = n => gl.getUniformLocation(prog,n);
+const uVP=U('uVP'), uM=U('uM'), uCam=U('uCam'), uBase=U('uBase'), uSpec=U('uSpec'),
+      uRough=U('uRough'), uAniso=U('uAniso'), uF0=U('uF0'), uFocusDist=U('uFocusDist'), uDofK=U('uDofK'),
+      uTime=U('uTime'), uGlow=U('uGlow'), uViewDir=U('uViewDir');
+const uL1=U('uLight1'), uL2=U('uLight2'), uL3=U('uLight3');
+const bU = n => gl.getUniformLocation(bprog,n);
+const bTime=bU('uTime'), bAsp=bU('uAsp');
+const pTex=gl.getUniformLocation(pprog,'uTex'), pPx=gl.getUniformLocation(pprog,'uPx'), pMaxR=gl.getUniformLocation(pprog,'uMaxR');
+// MSAA 离屏目标 + 解析纹理（景深后处理用）
+const FB = {ms:null,res:null,rb:null,db:null,tex:null,w:0,h:0};
+function ensureFBO(w,h){
+  if(FB.w===w && FB.h===h) return;
+  if(FB.ms){ gl.deleteFramebuffer(FB.ms); gl.deleteFramebuffer(FB.res); gl.deleteRenderbuffer(FB.rb); gl.deleteRenderbuffer(FB.db); gl.deleteTexture(FB.tex); }
+  const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES)||1);
+  FB.ms=gl.createFramebuffer(); FB.res=gl.createFramebuffer();
+  FB.rb=gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER,FB.rb);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER,samples,gl.RGBA8,w,h);
+  FB.db=gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER,FB.db);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER,samples,gl.DEPTH_COMPONENT24,w,h);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,FB.ms);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,FB.rb);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,FB.db);
+  FB.tex=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,FB.tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,FB.res);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,FB.tex,0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  FB.w=w; FB.h=h;
+}
+
+// ---------- 场景零件 ----------
+const parts = []; // {mesh, mat, pos, rot(z), node}
+function addPart(meshObj, mat, fn){ parts.push({m:meshObj, mat, fn}); }
+let NPART = 0;
+function mk(mb, mat, fn){ const m=mesh(mb); NPART++; addPart(m, mat, fn); return m; }
+
+// 齿轮系（模数 mod）
+const MOD = 0.055;
+const G1 = gearMesh(60, MOD, 0.11, {spokes:5, rim:1.30, hub:0.24, chamfer:MOD*0.20, flank:5});  // 条盒轮
+const G2 = gearMesh(28, MOD, 0.10, {spokes:4, rim:0.52, hub:0.15, chamfer:MOD*0.20, flank:6});  // 二轮
+const G3 = gearMesh(40, MOD, 0.09, {spokes:5, rim:0.72, hub:0.17, chamfer:MOD*0.20, flank:5});  // 三轮
+const G5 = gearMesh(20, MOD, 0.11, {spokes:4, rim:0.38, hub:0.13, chamfer:MOD*0.20, flank:7});  // 四轮
+const PIN = gearMesh(12, 0.050, 0.13, {chamfer:0.008, flank:6});                                  // 同轴小齿轮
+// 齿轮啮合：中心距 = m(z1+z2)/2；
+// 相位条件：z1(θ1+φ1-a) + z2(θ2+φ2-a-π) ≡ π (mod 2π)，即一齿正对对方齿槽
+function meshPhase(zi, zj, a, phi){ return (Math.PI - zi*(phi - a))/zj + a + Math.PI; }
+const gp = {}, PH = {};
+const A12 = -0.15, A23 = -0.90, A35 = 0.60;
+gp.g1 = [-3.40, 0.60];
+gp.g2 = [gp.g1[0] + MOD*(60+28)/2*Math.cos(A12), gp.g1[1] + MOD*(60+28)/2*Math.sin(A12)];
+gp.g3 = [gp.g2[0] + MOD*(28+40)/2*Math.cos(A23), gp.g2[1] + MOD*(28+40)/2*Math.sin(A23)];
+gp.g5 = [gp.g3[0] + MOD*(40+20)/2*Math.cos(A35), gp.g3[1] + MOD*(40+20)/2*Math.sin(A35)];
+PH.p2 = meshPhase(60, 28, A12, 0);
+PH.p3 = meshPhase(28, 40, A23, PH.p2);
+PH.p5 = meshPhase(40, 20, A35, PH.p3);
+
+// 夹板/桥板
+const PLATE = (()=>{ const mb=new MB(); const pts=[];
+  const R=5.4, seg=96; for(let i=0;i<seg;i++){ const a=i/seg*Math.PI*2; pts.push([Math.cos(a)*R,Math.sin(a)*R]); }
+  mb.extrude(pts, -0.36, -0.14, 0.03); return mb; })();
+function bar(mb,a,b,w,z0,z1,ch){ const dx=b[0]-a[0], dy=b[1]-a[1], l=Math.hypot(dx,dy)||1, ux=dx/l, uy=dy/l, nx=-uy*w/2, ny=ux*w/2;
+  mb.extrude([[a[0]-nx,a[1]-ny],[b[0]-nx,b[1]-ny],[b[0]+nx,b[1]+ny],[a[0]+nx,a[1]+ny]], z0, z1, ch===undefined?0.008:ch); }
+function bridgeMesh(a,b,w,z0,z1){ const mb=new MB(); bar(mb,a,b,w,z0,z1,0.03);
+  for(const p of [a,b]){ const pts=[]; for(let i=0;i<28;i++){ const t=i/28*Math.PI*2; pts.push([p[0]+Math.cos(t)*w/2,p[1]+Math.sin(t)*w/2]); }
+    mb.extrude(pts,z0,z1,0.03); }
+  return mb; }
+
+// 螺丝
+const SCREW = (()=>{ const mb=new MB(); mb.lathe([[0.0,0.0],[0.16,0.0],[0.16,0.05],[0.14,0.065],[0.0,0.065]],24);
+  // 一字槽
+  const slot=new MB(); slot.extrude([[-0.15,-0.018],[0.15,-0.018],[0.15,0.018],[-0.15,0.018]], 0.05, 0.068, 0.0);
+  return [mb,slot]; })();
+
+// 宝石轴承
+const JEWEL = (()=>{ const mb=new MB(); mb.lathe([[0.0,-0.02],[0.075,-0.02],[0.085,0.0],[0.085,0.035],[0.065,0.05],[0.0,0.05]],20); return mb; })();
+const CHATON = (()=>{ const mb=new MB(); mb.torus(0.105,0.022,28,10,0.035); return mb; })();
+
+// 摆轮
+const BALANCE = (()=>{ const mb=new MB();
+  mb.torus(1.00, 0.075, 96, 14, 0.0);                         // 轮缘
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2+0.5, ca=Math.cos(a), sa=Math.sin(a);   // 3 辐条
+    const w=0.045, l=0.93, loc=[[0.08,-w],[l,-w],[l,w],[0.08,w]];
+    mb.extrude(loc.map(p=>[p[0]*ca-p[1]*sa,p[0]*sa+p[1]*ca]), -0.035, 0.035, 0.012); }
+  mb.cyl(0.11, -0.06, 0.08, 28, 0.015);                       // 轮毂
+  // 配重螺丝
+  for(let s=0;s<12;s++){ const a=s/12*Math.PI*2; const cx=Math.cos(a)*1.075, cy=Math.sin(a)*1.075;
+    const loc=[[-0.02,-0.028],[0.05,-0.028],[0.05,0.028],[-0.02,0.028]];
+    mb.extrude(loc.map(p=>[cx+p[0]*Math.cos(a)-p[1]*Math.sin(a), cy+p[0]*Math.sin(a)+p[1]*Math.cos(a)]), -0.03, 0.03, 0.006); }
+  return mb; })();
+
+// 游丝（动态）—— 每帧重写
+const HAIR = { mb:new MB(), turns:11, seg:5, tube:6 };
+const hairMesh = (()=>{ const vao=gl.createVertexArray(), buf=gl.createBuffer(); gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  const S=32; gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,S,0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,S,12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2,2,gl.FLOAT,false,S,24);
+  gl.bindVertexArray(null); return {vao, buf, count:0}; })();
+function updateHair(B){
+  // B：摆角。游丝内端随摆轮转（内桩），外端固定在外桩 → 总卷绕角与外径随之"呼吸"
+  const mb=HAIR.mb; mb.d.length=0; mb.n=0;
+  const path=[]; const N=HAIR.turns*40;
+  const total = HAIR.turns*Math.PI*2 - B;                 // 总卷绕角：摆角越大卷得越紧
+  const r0=0.16, r1=0.80*(1.0 - 0.050*B);                 // 卷紧 → 外径收缩
+  for(let i=0;i<=N;i++){ const u=i/N; const r=r0+(r1-r0)*u; const a=B + u*total;
+    path.push([Math.cos(a)*r, Math.sin(a)*r, 0.0]); }
+  mb.tube(path, 0.0085, HAIR.tube);
+  gl.bindBuffer(gl.ARRAY_BUFFER, hairMesh.buf);
+  gl.bufferData(gl.ARRAY_BUFFER, mb.data(), gl.DYNAMIC_DRAW);
+  hairMesh.count = mb.n;
+}
+
+// 陀飞轮框架
+const CAGE_ARM = (()=>{ const mb=new MB(); // 三臂框架
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2+Math.PI/6, ca=Math.cos(a), sa=Math.sin(a);
+    const loc=[[0.10,-0.065],[1.42,-0.050],[1.42,0.050],[0.10,0.065]];
+    mb.extrude(loc.map(p=>[p[0]*ca-p[1]*sa,p[0]*sa+p[1]*ca]), -0.045, 0.045, 0.02); }
+  mb.cyl(0.19, -0.06, 0.07, 32, 0.02);
+  mb.torus(1.42, 0.050, 96, 12, 0.0);
+  return mb; })();
+const CAGE_PILLAR = (()=>{ const mb=new MB(); mb.cyl(0.055, -0.04, 0.62, 16, 0.012); return mb; })();
+const CAGE_TOP = (()=>{ const mb=new MB();
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2+Math.PI/6, ca=Math.cos(a), sa=Math.sin(a);
+    const loc=[[0.10,-0.060],[1.42,-0.045],[1.42,0.045],[0.10,0.060]];
+    mb.extrude(loc.map(p=>[p[0]*ca-p[1]*sa,p[0]*sa+p[1]*ca]), -0.04, 0.04, 0.018); }
+  mb.cyl(0.20, -0.05, 0.05, 32, 0.02); mb.torus(1.42, 0.045, 96, 12, 0.0); return mb; })();
+
+// 摆轮夹板（横跨陀飞轮的桥）
+const TOURB_BRIDGE = (()=>{ const mb=new MB(); const pts=[];
+  const n=64; for(let i=0;i<n;i++){ const a=i/n*Math.PI*2, r=0.30+0.0; pts.push([Math.cos(a)*r, Math.sin(a)*r]); }
+  mb.extrude(pts, 0, 0.10, 0.02);
+  const bar=[[-1.95,-0.13],[1.95,-0.13],[1.95,0.13],[-1.95,0.13]]; mb.extrude(bar, 0, 0.10, 0.03);
+  return mb; })();
+
+// ---------- 装配（网格只建一次，循环里只改矩阵） ----------
+let T = 0;
+const CAGE_Z = 0.30, BAL_Z = 0.44, HAIR_Z = 0.56, TOP_Z = 0.86, BRIDGE_Z = 0.98;
+const ESC_Z = 0.64, ROLLER_Z = 0.705;
+const ESC_C = [0.82, 0.0];      // 擒纵轮中心（框架局部坐标）
+const FORK_P = [0.34, 0.0];     // 擒纵叉轴
+const BEAT = 9.0;                                   // 摆频：每秒 9/π ≈ 2.9 次摆动
+const cageAngle = t => t*0.55;                      // 框架转速
+const balAngle  = t => 1.9*Math.sin(BEAT*t);        // 摆轮摆角（±109°，往复）
+const forkAngle = t => 0.16*Math.tanh(5.0*Math.sin(BEAT*t));   // 擒纵叉：过零时换向
+const escAngle  = t => { const u=BEAT*t/Math.PI, n=Math.floor(u), f=u-n, k=f<0.22?f/0.22:1.0;
+  return (Math.PI/15)*(n + k*k*(3.0-2.0*k)); };     // 擒纵轮：每摆一次跳半齿
+// —— 擒纵机构（装在陀飞轮框架内，随框架一起转）——
+const ESC = (()=>{ const mb=new MB(), z=15, rt=0.30, rr=0.185, pts=[];
+  for(let k=0;k<z;k++){ const c=k/z*Math.PI*2, P=(r,a)=>pts.push([Math.cos(c+a)*r, Math.sin(c+a)*r]);
+    P(rr,-0.115); P(rt*0.88,-0.03); P(rt,0.055); P(rt*0.94,0.115); P(rt*0.78,0.125); P(rr,0.20); }
+  const inner=pts.map(p=>{ const a=Math.atan2(p[1],p[0]); return [Math.cos(a)*0.150,Math.sin(a)*0.150]; });
+  ringExtrude(mb, pts, inner, -0.026, 0.026, 0.007);
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2; bar(mb,[Math.cos(a)*0.03,Math.sin(a)*0.03],[Math.cos(a)*0.158,Math.sin(a)*0.158],0.030,-0.018,0.018,0.006); }
+  mb.cyl(0.060,-0.045,0.050,20,0.008); return mb; })();
+const FORK = (()=>{ const mb=new MB();
+  bar(mb,[-0.31,0],[0.02,0],0.040,-0.022,0.022,0.008);              // 叉身（指向摆轮轴）
+  bar(mb,[-0.37,0.040],[-0.29,0.020],0.026,-0.022,0.022,0.006);    // 叉角
+  bar(mb,[-0.37,-0.040],[-0.29,-0.020],0.026,-0.022,0.022,0.006);
+  bar(mb,[0,0],[0.2332,0.1425],0.034,-0.022,0.022,0.007);          // 两臂伸向擒纵轮
+  bar(mb,[0,0],[0.2332,-0.1425],0.034,-0.022,0.022,0.007);
+  mb.cyl(0.048,-0.04,0.045,20,0.008); return mb; })();
+const PALLET = (()=>{ const mb=new MB();
+  for(const sgn of [1,-1]){ const a=(sgn>0?150:210)*Math.PI/180, r=[Math.cos(a),Math.sin(a)], c=[0.2332,sgn*0.1425];
+    bar(mb,[c[0]-r[0]*0.036,c[1]-r[1]*0.036],[c[0]+r[0]*0.030,c[1]+r[1]*0.030],0.028,-0.036,0.036,0.006); }
+  return mb; })();
+const ROLLER  = (()=>{ const mb=new MB(); mb.cyl(0.095,-0.018,0.018,28,0.006); return mb; })();
+const IMPULSE = (()=>{ const mb=new MB(), pts=[]; for(let i=0;i<14;i++){ const a=i/14*Math.PI*2; pts.push([0.072+Math.cos(a)*0.016, Math.sin(a)*0.016]); }
+  mb.extrude(pts,-0.065,0.018,0.004); return mb; })();
+const STAFF   = (()=>{ const mb=new MB(); mb.cyl(0.018,0.26,0.80,14,0.004); return mb; })();
+const COLLET  = (()=>{ const mb=new MB(); mb.cyl(0.165,HAIR_Z-0.030,HAIR_Z+0.030,24,0.008); return mb; })();
+const STUD    = (()=>{ const mb=new MB(); bar(mb,[0.74,0],[0.92,0],0.070,HAIR_Z-0.045,HAIR_Z+0.050,0.012); return mb; })();
+const STUDARM = (()=>{ const mb=new MB(); bar(mb,[0.16,0],[0.80,0],0.050,HAIR_Z-0.075,HAIR_Z-0.040,0.008); return mb; })();
+const BRZ = 0.30;
+const MESH = {};
+function reg(name, mb){ MESH[name] = mesh(mb); return MESH[name]; }
+reg('plate',PLATE); reg('bridgeA',bridgeMesh(gp.g1,gp.g2,0.38,BRZ,BRZ+0.14)); reg('bridgeB',bridgeMesh(gp.g3,gp.g5,0.34,BRZ,BRZ+0.14));
+reg('screw',SCREW[0]); reg('screwSlot',SCREW[1]); reg('jewel',JEWEL); reg('chaton',CHATON);
+reg('g1',G1); reg('g2',G2); reg('g3',G3); reg('g5',G5); reg('pinion',PIN);
+reg('balance',BALANCE); reg('cageArm',CAGE_ARM); reg('cageTop',CAGE_TOP); reg('pillar',CAGE_PILLAR); reg('tbridge',TOURB_BRIDGE);
+reg('esc',ESC); reg('fork',FORK); reg('pallet',PALLET); reg('roller',ROLLER); reg('impulse',IMPULSE);
+reg('staff',STAFF); reg('collet',COLLET); reg('stud',STUD); reg('studArm',STUDARM);
+const PLATE_SCREWS = [[1.9,2.1,0.4],[-1.2,2.6,1.1],[2.6,-1.4,2.0],[-2.4,-1.7,0.3],[0.6,-2.9,1.7],[-4.4,-0.9,2.6]];
+
+function scene(){
+  const A = cageAngle(T), B = balAngle(T);
+  const out = [];
+  const cageM = M4.trs(0,0,0,0,0,A,1);                       // 框架整体旋转
+  const at = (x,y,z,rz) => M4.mul(cageM, M4.trs(x,y,z,0,0,rz,1));
+  // —— 陀飞轮框架 ——
+  out.push([MESH.cageArm, MAT.steel, at(0,0,CAGE_Z,0)]);
+  out.push([MESH.cageTop, MAT.steel, at(0,0,TOP_Z,0)]);
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2+Math.PI/6;
+    out.push([MESH.pillar, MAT.steel, at(Math.cos(a)*1.42,Math.sin(a)*1.42,CAGE_Z,0)]); }
+  // —— 摆轮 / 游丝 / 摆轴 / 外桩 ——
+  out.push([MESH.balance, MAT.rose, at(0,0,BAL_Z,B)]);
+  out.push([hairMesh, MAT.hair, at(0,0,HAIR_Z,0)]);
+  out.push([MESH.collet, MAT.steel, at(0,0,0,B)]);
+  out.push([MESH.staff, MAT.steel, at(0,0,0,0)]);
+  out.push([MESH.stud, MAT.steel, at(0,0,0,0)]);
+  out.push([MESH.studArm, MAT.steel, at(0,0,0,0)]);
+  out.push([MESH.roller, MAT.steel, at(0,0,ROLLER_Z,B)]);
+  out.push([MESH.impulse, MAT.ruby, at(0,0,ROLLER_Z,B)]);
+  // —— 擒纵轮（步进）+ 擒纵叉（往复）——
+  out.push([MESH.esc, MAT.steel, at(ESC_C[0],ESC_C[1],ESC_Z,escAngle(T))]);
+  const forkM = M4.mul(cageM, M4.trs(FORK_P[0],FORK_P[1],ESC_Z,0,0,forkAngle(T),1));
+  out.push([MESH.fork, MAT.steel, forkM]);
+  out.push([MESH.pallet, MAT.ruby, forkM]);
+  // —— 框架上的宝石轴承 / 黄金套筒 / 蓝钢螺丝 ——
+  for(let s=0;s<3;s++){ const a=s/3*Math.PI*2+Math.PI/6, a2=a+1.05;
+    out.push([MESH.jewel, MAT.ruby, at(Math.cos(a)*1.42,Math.sin(a)*1.42,TOP_Z+0.075,0)]);
+    out.push([MESH.chaton, MAT.gold, at(Math.cos(a)*1.42,Math.sin(a)*1.42,TOP_Z+0.105,0)]);
+    const sm = at(Math.cos(a2)*0.62,Math.sin(a2)*0.62,TOP_Z+0.040,0.6*s);
+    out.push([MESH.screw, MAT.blue, sm]); out.push([MESH.screwSlot, MAT.dark, sm]); }
+  out.push([MESH.jewel, MAT.ruby, at(0,0,TOP_Z+0.055,0)]);
+  out.push([MESH.chaton, MAT.gold, at(0,0,TOP_Z+0.085,0)]);
+  // —— 陀飞轮上夹板（固定，不随框架转）——
+  const bc=Math.cos(0.35), bs=Math.sin(0.35);
+  out.push([MESH.tbridge, MAT.steel, M4.trs(0,0,BRIDGE_Z,0,0,0.35,1)]);
+  out.push([MESH.jewel, MAT.ruby, M4.trs(0,0,BRIDGE_Z+0.105,0,0,0,1)]);
+  out.push([MESH.chaton, MAT.gold, M4.trs(0,0,BRIDGE_Z+0.135,0,0,0,1)]);
+  for(const sx of [-1.72,1.72]){ const m=M4.trs(sx*bc,sx*bs,BRIDGE_Z+0.100,0,0,0.9,1);
+    out.push([MESH.screw, MAT.blue, m]); out.push([MESH.screwSlot, MAT.dark, m]); }
+  // —— 齿轮系（渐开线啮合，反向旋转）——
+  const r1=T*0.30, r2=-r1*60/28, r3=-r2*28/40, r5=-r3*40/20;
+  out.push([MESH.g1, MAT.brass, M4.trs(gp.g1[0],gp.g1[1],0.00,0,0,r1,1)]);
+  out.push([MESH.g2, MAT.gold,  M4.trs(gp.g2[0],gp.g2[1],0.03,0,0,r2+PH.p2,1)]);
+  out.push([MESH.g3, MAT.brass, M4.trs(gp.g3[0],gp.g3[1],0.06,0,0,r3+PH.p3,1)]);
+  out.push([MESH.g5, MAT.gold,  M4.trs(gp.g5[0],gp.g5[1],0.03,0,0,r5+PH.p5,1)]);
+  out.push([MESH.pinion, MAT.steel, M4.trs(gp.g2[0],gp.g2[1],0.14,0,0,r2+PH.p2,1)]);
+  out.push([MESH.pinion, MAT.steel, M4.trs(gp.g3[0],gp.g3[1],0.16,0,0,r3+PH.p3,1)]);
+  out.push([MESH.pinion, MAT.steel, M4.trs(gp.g5[0],gp.g5[1],0.14,0,0,r5+PH.p5,1)]);
+  // —— 主夹板 / 轮系夹板 / 宝石 / 螺丝 ——
+  out.push([MESH.plate, MAT.plate, M4.ident()]);
+  out.push([MESH.bridgeA, MAT.plate, M4.ident()]);
+  out.push([MESH.bridgeB, MAT.plate, M4.ident()]);
+  for(const p of [gp.g1,gp.g2,gp.g3,gp.g5]){
+    out.push([MESH.jewel, MAT.ruby, M4.trs(p[0],p[1],BRZ+0.145,0,0,0,1)]);
+    out.push([MESH.chaton, MAT.gold, M4.trs(p[0],p[1],BRZ+0.175,0,0,0,1)]); }
+  for(const [a,b] of [[gp.g1,gp.g2],[gp.g3,gp.g5]]) for(const f of [0.34,0.66]){
+    const m=M4.trs(a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, BRZ+0.140, 0,0,0.5+f*2.0,1);
+    out.push([MESH.screw, MAT.blue, m]); out.push([MESH.screwSlot, MAT.dark, m]); }
+  for(const [x,y,rz] of PLATE_SCREWS){ const m=M4.trs(x,y,-0.140,0,0,rz,1);
+    out.push([MESH.screw, MAT.blue, m]); out.push([MESH.screwSlot, MAT.dark, m]); }
+  return out;
+}
+
+// ---------- 相机 ----------
+const cam = { pos:[1.7, -3.4, 2.8], tgt:[-0.25,0.0,0.5], up:[0,0,1], fov:40*Math.PI/180,
+              focus:[0,0,0.55], dof:0.28 };
+
+// ---------- 渲染循环 ----------
+let W=0,H=0, scale=1.0, fpsAvg=60, lastT=performance.now(), frame=0;
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2) * scale;
+  const w = Math.max(320, Math.floor(window.innerWidth*dpr)), h = Math.max(180, Math.floor(window.innerHeight*dpr));
+  if(w===W && h===H) return; W=w; H=h; canvas.width=W; canvas.height=H; }
+window.addEventListener('resize', ()=>{ W=0; resize(); });
+
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0); gl.bindVertexArray(null);
+
+gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+
+function draw(tms){
+  const t = tms/1000;
+  T = t;
+  resize();
+  frame++;
+  const now = performance.now(), dt = now-lastT; lastT = now;
+  if(dt>0 && frame>3){ fpsAvg = fpsAvg*0.9 + (1000/dt)*0.1; }
+  // 自适应降采样
+  if(frame>20 && frame%10===0){
+    if(fpsAvg < 24 && scale > 0.35) scale = Math.max(0.35, scale*0.85), W=0;
+    else if(fpsAvg > 50 && scale < 1.0) scale = Math.min(1.0, scale*1.08), W=0;
+  }
+  const asp = W/H;
+  ensureFBO(W,H);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, FB.ms);
+  gl.viewport(0,0,W,H);
+  gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  // 背景（虚化光斑 + 尘埃）
+  gl.disable(gl.DEPTH_TEST); gl.useProgram(bprog);
+  gl.uniform1f(bTime, t); gl.uniform1f(bAsp, asp);
+  gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLES,0,6);
+  gl.enable(gl.DEPTH_TEST);
+  // 主体
+  const proj = M4.persp(cam.fov, asp, 0.1, 40);
+  const view = M4.look(cam.pos, cam.tgt, cam.up);
+  const vp = M4.mul(proj, view);
+  const vdir = v3norm(v3sub(cam.tgt, cam.pos));
+  const focusDist = v3dot(v3sub(cam.focus, cam.pos), vdir);
+  gl.useProgram(prog);
+  gl.uniformMatrix4fv(uVP,false,vp);
+  gl.uniform3fv(uCam, cam.pos); gl.uniform3fv(uViewDir, vdir);
+  gl.uniform3fv(uL1, [-0.55, 0.75, 0.62]);   // 暖侧逆光
+  gl.uniform3fv(uL2, [ 0.80,-0.45, 0.40]);   // 冷补光
+  gl.uniform3fv(uL3, [ 0.10, 0.90,-0.30]);
+  gl.uniform1f(uFocusDist, focusDist); gl.uniform1f(uDofK, cam.dof); gl.uniform1f(uTime, t);
+  updateHair(balAngle(t));
+  const list = scene();
+  let tris = 0;
+  for(const [m, mat, M] of list){
+    gl.uniformMatrix4fv(uM,false,M);
+    gl.uniform3fv(uBase, mat.base); gl.uniform3fv(uSpec, mat.spec);
+    gl.uniform1f(uRough, mat.rough); gl.uniform1f(uAniso, mat.aniso); gl.uniform1f(uF0, mat.f0); gl.uniform1f(uGlow, 0);
+    gl.bindVertexArray(m.vao); gl.drawArrays(gl.TRIANGLES,0,m.count); tris += m.count/3;
+  }
+  // 解析 MSAA → 后处理（景深散景）
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, FB.ms); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, FB.res);
+  gl.blitFramebuffer(0,0,W,H,0,0,W,H,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0,0,W,H);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(pprog);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, FB.tex);
+  gl.uniform1i(pTex,0); gl.uniform2f(pPx,1/W,1/H); gl.uniform1f(pMaxR,0.013*W);
+  gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLES,0,6);
+  gl.enable(gl.DEPTH_TEST);
+  if(frame%15===0 || frame<3) HUD.textContent = `案例04 · WebGL2 · ${list.length} parts · ${Math.round(tris)} tris · ${W}×${H} · ${fpsAvg.toFixed(0)} fps`;
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
