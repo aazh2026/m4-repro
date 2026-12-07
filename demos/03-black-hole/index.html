@@ -1,127 +1,410 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>03 · 黑洞 — 广义相对论光线步进</title>
+<title>案例03 · 黑洞（广义相对论光线步进）</title>
 <style>
-html,body{margin:0;height:100%;background:#000;overflow:hidden}
-canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
-#h{position:fixed;left:18px;bottom:14px;font:12px/1.4 -apple-system,system-ui,sans-serif;color:#d8c4ac;opacity:.5;letter-spacing:.1em;pointer-events:none}
-#e{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#d8c4ac;font:14px system-ui,sans-serif}
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+  #hud {
+    position: fixed; left: 14px; bottom: 10px; z-index: 2;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: rgba(255,255,255,.74); letter-spacing: .02em; white-space: nowrap;
+    text-shadow: 0 1px 2px rgba(0,0,0,.95), 0 0 6px rgba(0,0,0,.8);
+    pointer-events: none; user-select: none;
+  }
 </style>
 </head>
 <body>
-<canvas id="c"></canvas>
-<div id="h">03 · BLACK HOLE · KERR-LIKE GEODESIC RAY MARCHING</div>
-<div id="e">需要 WebGL2</div>
+<canvas id="gl"></canvas>
+<div id="hud">案例03 · 黑洞 · 启动中…</div>
 <script>
-const cv=document.getElementById('c'),gl=cv.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
-if(!gl){document.getElementById('e').style.display='flex';throw 0;}
-const VS=`#version 300 es
-in vec2 a;void main(){gl_Position=vec4(a,0,1);}`;
-const FS=`#version 300 es
+(function () {
+  'use strict';
+
+  var canvas = document.getElementById('gl');
+  var hud = document.getElementById('hud');
+  var gl = canvas.getContext('webgl2', {
+    antialias: false, alpha: false, depth: false, stencil: false,
+    powerPreference: 'high-performance'
+  });
+  if (!gl) { hud.textContent = '案例03 · 黑洞 · 需要 WebGL2（当前环境不支持）'; return; }
+
+  // ---------------------------------------------------------------- shaders
+  var VS = [
+    '#version 300 es',
+    'in vec2 aPos;',
+    'void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }'
+  ].join('\n');
+
+  var FS = `#version 300 es
 precision highp float;
-uniform vec2 uRes;uniform float uT,uPx;uniform int uSteps;
-out vec4 o;
-const float RIN=2.6,ROUT=9.,SPIN=.12;
-float h1(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
-vec3 h3(vec3 p){return vec3(h1(p),h1(p+31.7),h1(p+57.3));}
-float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
- return mix(mix(mix(h1(i),h1(i+vec3(1,0,0)),f.x),mix(h1(i+vec3(0,1,0)),h1(i+vec3(1,1,0)),f.x),f.y),
-  mix(mix(h1(i+vec3(0,0,1)),h1(i+vec3(1,0,1)),f.x),mix(h1(i+vec3(0,1,1)),h1(i+vec3(1,1,1)),f.x),f.y),f.z);}
-float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*vn(p);p=p*2.03+7.;a*=.5;}return s;}
-// procedural sky: 3 star layers on a 3D lattice + faint nebula
-vec3 sky(vec3 d){vec3 c=vec3(0);
- for(int L=0;L<3;L++){
-  float sc=40.*pow(2.,float(L));
-  vec3 q=d*sc,ip=floor(q),fp=fract(q),h=h3(ip);
-  float m=h1(ip+9.1),sz=mix(.05,.11,h1(ip+4.7));
-  float rad=max(sz,uPx*sc*.9);
-  float s=1.-smoothstep(0.,rad,length(fp-(.3+.4*h)));
-  float b=pow(m,14.+9.*float(L))*min(1.,pow(sz/rad,1.5));
-  c+=mix(vec3(1,.78,.55),vec3(.65,.8,1),h1(ip+2.3))*b*s*3.;
- }
- float bd=exp(-pow(dot(d,normalize(vec3(.35,.9,.25)))*2.4,2.));
- c+=vec3(.003,.007,.02)*pow(fbm(d*2.3+5.),2.)*1.4+vec3(.02,.014,.03)*bd*pow(fbm(d*6.+2.),2.5);
- return c;}
-// thin accretion disk: Keplerian shear turbulence + Doppler beaming + gravitational redshift
-float dn(float ph,float r,float a){return fbm(vec3(cos(ph+a)*1.1,sin(ph+a)*1.1,r*2.6));}
-vec3 disk(vec3 hp,vec3 d,float r,out float al){
- float ph=atan(hp.z,hp.x),w=sqrt(.5/r);
- vec3 tg=vec3(-hp.z,0.,hp.x)/r;
- float g=sqrt(1.-w*w)/(1.+w*dot(tg,d))*sqrt(1.-1./r);
- float om=2.6/pow(r,1.5),t=uT*.3,a1=fract(t),a2=fract(t+.5);
- float dens=mix(dn(ph,r,om*(a1-.5)*3.),dn(ph,r,om*(a2-.5)*3.),abs(2.*a1-1.));
- dens=smoothstep(.28,.74,dens)*(.6+.4*sin(2.*ph+7.*log(r)-uT*.4));
- float e=smoothstep(RIN,RIN+.6,r)*(1.-smoothstep(ROUT-3.5,ROUT,r));
- float T=pow(RIN/r,.75)*g;
- vec3 c=mix(vec3(1,.28,.05),vec3(1,.72,.32),smoothstep(.6,1.25,T));
- c=mix(c,vec3(1,.96,.9),smoothstep(1.25,2.1,T));
- al=clamp(e*(.25+1.4*dens),0.,1.);
- return c*pow(RIN/r,2.2)*(.15+2.2*dens)*pow(g,3.)*e*2.4;}
-// null geodesic integration: a = -1.5 h^2 p / r^5 (rs=1) + Kerr-like frame dragging
-vec3 march(vec3 ro,vec3 rd){vec3 p=ro,v=rd,col=vec3(0);float A=0.;bool esc=false;
- vec3 L=cross(p,v);float h2=dot(L,L);
- for(int i=0;i<220;i++){
-  if(i>=uSteps||A>.96)break;
-  float r2=dot(p,p),r=sqrt(r2),ir=1./r,ir3=ir/r2;
-  float dt=clamp(.085*(r-.9),.012,1.7);
-  vec3 a=-1.5*h2*ir3*ir*ir*p+SPIN*2.*vec3(v.z,0.,-v.x)*ir3;
-  vec3 np=p+v*dt+.5*a*dt*dt;
-  v+=a*dt;
-  if(p.y*np.y<0.){
-   vec3 hp=mix(p,np,p.y/(p.y-np.y));float hr=length(hp.xz);
-   if(hr>RIN&&hr<ROUT){float al;vec3 e=disk(hp,v,hr,al);col+=(1.-A)*e;A+=(1.-A)*al;}
+precision highp int;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform mat3  uCamMat;
+uniform float uFovX;
+uniform int   uSteps;
+uniform vec2  uFlare;
+uniform float uFrame;
+
+out vec4 outColor;
+
+const float TAU   = 6.28318530718;
+const float R_IN  = 2.3;    // 吸积盘内缘（近似 ISCO），单位 r_s
+const float R_OUT = 11.5;   // 吸积盘外缘
+const float R_ESC = 30.0;   // 逃逸半径
+const float J     = 0.35;   // 黑洞角动量（M = 0.5, a/M = 0.7）
+const vec3  SPIN  = vec3(0.0, 1.0, 0.0);
+const vec3  MW_AXIS = vec3(0.1089, 0.8709, -0.4790);
+const vec3  G1 = vec3(0.9893, 0.0954, 0.1097);
+const vec3  G2 = vec3(0.9148, -0.0671, 0.3982);
+
+// ------------------------------------------------------------ hash / noise
+float hash21(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec3 hash32(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+             mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+// 周期噪声：x 方向按 per 个格子回绕，用于极坐标纹理（无接缝）
+float vnoiseP(vec2 p, float per){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float x0 = mod(i.x, per), x1 = mod(i.x + 1.0, per);
+  float a = hash21(vec2(x0, i.y)),        b = hash21(vec2(x1, i.y));
+  float c = hash21(vec2(x0, i.y + 1.0)),  d = hash21(vec2(x1, i.y + 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbmP(vec2 p, float per){
+  float s = 0.0, a = 0.5, n = 0.0;
+  for (int i = 0; i < 5; i++){
+    s += a * vnoiseP(p, per); n += a;
+    p = p * 2.0 + vec2(3.0, 7.7); per *= 2.0; a *= 0.5;
   }
-  p=np;
-  if(dot(np,np)<1.)break;
-  if(r>30.&&dot(p,v)>0.){esc=true;break;}
- }
- if(esc)col+=(1.-A)*sky(normalize(v));
- return col;}
+  return s / n;
+}
+
+// --------------------------------------------------------------- 黑体色带
+vec3 heat(float t){
+  t = clamp(t, 0.0, 3.0);
+  vec3 c = mix(vec3(0.85, 0.10, 0.02), vec3(1.0, 0.42, 0.07), smoothstep(0.0, 0.55, t));
+  c = mix(c, vec3(1.0, 0.76, 0.40), smoothstep(0.45, 1.0, t));
+  c = mix(c, vec3(1.0, 0.95, 0.86), smoothstep(0.9, 1.5, t));
+  c = mix(c, vec3(0.80, 0.90, 1.0), smoothstep(1.5, 2.4, t));
+  return c;
+}
+
+// ------------------------------------------------------------------ 吸积盘
+// p: 盘面上的交点；v: 光线在该点的行进方向（单位向量，背向观察者）
+vec4 diskShade(vec3 p, vec3 v, float time){
+  float r = length(p.xz);
+  float eIn  = smoothstep(R_IN, R_IN * 1.18, r);
+  float eOut = 1.0 - smoothstep(R_OUT * 0.5, R_OUT, r);
+  float edge = eIn * eOut;
+  if (edge <= 0.001) return vec4(0.0);
+
+  float phi = atan(p.z, p.x);
+  float om  = sqrt(0.5 / (r * r * r));           // 开普勒角速度
+
+  // 差动自转：用两相位 flow-map 混合，避免纹理被无限剪切
+  float ph1 = fract(time * 0.035), ph2 = fract(time * 0.035 + 0.5);
+  float w1  = 1.0 - abs(2.0 * ph1 - 1.0);
+  const float T = 26.0;
+  float u1 = (phi + om * T * ph1) / TAU * 8.0;
+  float u2 = (phi + om * T * ph2) / TAU * 8.0;
+  float vv = log(r) * 9.0;
+  float n  = fbmP(vec2(u1, vv), 8.0) * w1 + fbmP(vec2(u2, vv), 8.0) * (1.0 - w1);
+  float rings = vnoise(vec2(r * 3.3, 4.7));
+  n = smoothstep(0.30, 0.72, n * 0.8 + rings * 0.3);
+  float dens = 0.18 + 0.82 * n;
+
+  // 相对论多普勒 + 聚束 + 引力红移
+  vec3  tang = normalize(vec3(-p.z, 0.0, p.x));
+  float beta = sqrt(0.5 / r);
+  float gam  = 1.0 / sqrt(1.0 - beta * beta);
+  float cosT = dot(tang, -v);                    // 光朝 -v 方向飞向观察者
+  float dop  = 1.0 / (gam * (1.0 - beta * cosT));
+  float grav = sqrt(max(1.0 - 1.0 / r, 0.05));
+  float g    = dop * grav;
+
+  float temp = pow(R_IN / r, 0.7);
+  float inten = pow(g, 3.3) * pow(R_IN / r, 1.6) * (0.55 + 2.2 * temp);
+  vec3 col = heat(temp * g * 1.55) * inten * dens * edge * 2.6;
+  float rim = exp(-(r - R_IN) / 0.45) * eIn;
+  col += heat(1.7 * g) * rim * pow(g, 3.0) * 1.4;
+
+  float a = clamp(dens * edge * 0.92, 0.0, 1.0);
+  return vec4(col, a);
+}
+
+// -------------------------------------------------------------------- 星空
+vec3 starLayer(vec2 uv, float face, float scale, float dens, float seed, float sharp){
+  vec2 p = uv * scale;
+  vec2 i = floor(p), f = fract(p);
+  vec3 h = hash32(i + vec2(face * 17.0 + seed, seed * 3.1));
+  if (h.x > dens) return vec3(0.0);
+  vec2 c = 0.18 + 0.64 * h.yz;
+  vec2 dv = f - c;
+  float b = pow(hash21(i * 1.31 + vec2(seed, face * 5.0)), 7.0);
+  float s = exp(-dot(dv, dv) * sharp);
+  vec3 tint = mix(vec3(1.0, 0.78, 0.55), vec3(0.68, 0.82, 1.0), fract(h.z * 7.13));
+  return tint * s * (0.22 + 3.6 * b);
+}
+vec3 galaxy(vec3 d, vec3 g, vec3 tint, float s){
+  float c = dot(d, g);
+  float ang2 = 2.0 * (1.0 - c);
+  float core = exp(-ang2 / (s * s));
+  float halo = exp(-ang2 / (s * s * 9.0));
+  float m = 0.62 + 0.38 * sin(d.x * 41.0 + d.y * 29.0) * sin(d.z * 37.0 + d.x * 13.0);
+  return tint * (core * 1.15 + halo * 0.16) * m;
+}
+vec3 sky(vec3 d){
+  vec3 a = abs(d);
+  vec2 uv; float face;
+  if (a.x >= a.y && a.x >= a.z)      { uv = d.yz / a.x; face = d.x > 0.0 ? 0.0 : 1.0; }
+  else if (a.y >= a.z)               { uv = d.xz / a.y; face = d.y > 0.0 ? 2.0 : 3.0; }
+  else                               { uv = d.xy / a.z; face = d.z > 0.0 ? 4.0 : 5.0; }
+  float bb = dot(d, MW_AXIS) * 3.0;
+  float band = exp(-bb * bb);
+  float dust = 0.5 + 0.5 * sin(d.x * 9.0 + 2.0 * sin(d.z * 7.0 + d.y * 5.0));
+  vec3 col = vec3(0.004, 0.006, 0.014)
+           + vec3(0.028, 0.045, 0.090) * band * (0.35 + 0.65 * dust)
+           + vec3(0.070, 0.030, 0.075) * band * dust * dust * 0.5;
+  col += starLayer(uv, face, 26.0, 0.30 + 0.35 * band, 1.0, 420.0);
+  col += starLayer(uv, face, 70.0, 0.22 + 0.45 * band, 2.0, 1400.0) * 0.55;
+  col += galaxy(d, G1, vec3(0.75, 0.86, 1.0), 0.055);
+  col += galaxy(d, G2, vec3(1.0, 0.74, 0.80), 0.040);
+  return col;
+}
+
+// -------------------------------------------------------------------- 主循环
 void main(){
- vec2 uv=(gl_FragCoord.xy-.5*uRes)/uRes.y;
- float az=uT*.06+.9,el=.13+.035*sin(uT*.11),dd=15.5-3.5*sin(uT*.05+.3);
- vec3 ro=dd*vec3(cos(el)*cos(az),sin(el),cos(el)*sin(az));
- vec3 f=normalize(-ro),rt=normalize(cross(vec3(0,1,0),f)),up=cross(f,rt);
- vec3 rd=normalize(f*1.05+uv.x*rt+uv.y*up);
- vec3 col=march(ro,rd);
- float dl=length(uv);
- col+=vec3(1,.55,.25)*.006*exp(-dl*3.5);
- col+=vec3(1,.75,.45)*.03*exp(-abs(uv.y)*50.)*exp(-abs(uv.x)*1.1);
- col=pow(1.-exp(-col*1.7),vec3(.4545));
- col+=(h1(vec3(gl_FragCoord.xy,uT))-.5)/255.;
- o=vec4(col,1);}`;
-const mk=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o;};
-const pr=gl.createProgram();gl.attachShader(pr,mk(gl.VERTEX_SHADER,VS));gl.attachShader(pr,mk(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);
-if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));
-gl.useProgram(pr);
-gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
-const at=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
-const uR=gl.getUniformLocation(pr,'uRes'),uT=gl.getUniformLocation(pr,'uT'),uS=gl.getUniformLocation(pr,'uSteps'),uP=gl.getUniformLocation(pr,'uPx');
-let scale=.45,steps=100,ema=16,last=0,cool=0,bad=0,badT=-1e9,t0=0,n=0;
-const size=()=>{const d=Math.min(window.devicePixelRatio||1,2);cv.width=Math.max(64,Math.round(innerWidth*d*scale));cv.height=Math.max(36,Math.round(innerHeight*d*scale));};
-// adaptive quality: drop render scale first, then step count; climb back when frames hit vsync
-const tune=now=>{
- if(ema>36){if(scale>.36){scale=Math.max(.35,scale*.75);bad=scale;badT=now;}else if(steps>64)steps=Math.max(64,steps-20);}
- else if(ema<21){
-  if(steps<104)steps=Math.min(104,steps+12);
-  else if(scale<1&&(now-badT>5000||scale*1.25<bad*.93))scale=Math.min(1,scale*1.25);
-  else if(scale>=1&&steps<190)steps=Math.min(190,steps+15);}
- size();};
-addEventListener('resize',size);
-document.addEventListener('visibilitychange',()=>{last=0;ema=16;});
-size();
-function loop(now){
- requestAnimationFrame(loop);
- if(!last){last=now;t0=now;}
- const dt=now-last;last=now;
- if(n++>3){ema=ema*.8+Math.min(dt,400)*.2;if(now-cool>450){cool=now;tune(now);}}
- gl.viewport(0,0,cv.width,cv.height);
- gl.uniform2f(uR,cv.width,cv.height);gl.uniform1f(uT,(now-t0)/1e3);gl.uniform1i(uS,steps);gl.uniform1f(uP,.952/cv.height);
- gl.drawArrays(gl.TRIANGLES,0,3);}
-requestAnimationFrame(loop);
+  vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+  float aspect = uRes.x / uRes.y;
+  vec3 dir = normalize(uCamMat * vec3(ndc.x * uFovX, ndc.y * uFovX / aspect, 1.0));
+
+  vec3 pos = uCamPos;
+  vec3 vel = dir;
+  vec3 col = vec3(0.0);
+  float trans = 1.0;
+  float haze = 0.0;
+  float rMin = 1.0e9;
+  bool absorbed = false;
+  bool escaped = false;
+
+  vec3 L0 = cross(pos, vel);
+  float b2 = dot(L0, L0);
+  float stepMul = b2 > 170.0 ? 3.0 : 1.0;        // 远距离光线：粗步长
+
+  for (int i = 0; i < 160; i++){
+    if (i >= uSteps) break;
+    float r2 = dot(pos, pos);
+    float r  = sqrt(r2);
+    if (r < rMin) rMin = r;
+    if (r < 1.0) { absorbed = true; break; }                       // 落入视界
+    if (r > R_ESC && dot(pos, vel) > 0.0) { escaped = true; break; } // 逃逸
+
+    float dt = clamp(0.18 * (r - 0.95), 0.03, 1.2) * stepMul;
+    vec3 h  = cross(pos, vel);
+    float h2 = dot(h, h);
+    // 史瓦西零测地线（u'' = -u + 3Mu^2 的三维形式）+ 参考系拖拽（引力磁）
+    vec3 acc = -1.5 * h2 * pos / (r2 * r2 * r);
+    vec3 rh  = pos / r;
+    vec3 B   = (2.0 * J / (r2 * r)) * (3.0 * rh * rh.y - SPIN);
+    acc -= cross(vel, B);
+
+    vec3 prev = pos;
+    vel += acc * dt;
+    pos += vel * dt;
+
+    if (prev.y * pos.y < 0.0) {                                    // 穿过盘面
+      float tt = prev.y / (prev.y - pos.y);
+      vec4 d = diskShade(mix(prev, pos, tt), normalize(vel), uTime);
+      col += trans * d.rgb;
+      trans *= 1.0 - d.a;
+      if (trans < 0.02) break;
+    }
+
+    float rr = length(pos.xz);
+    float hz = exp(-abs(pos.y) * 4.0)
+             * clamp((R_OUT - rr) * 0.3, 0.0, 1.0)
+             * clamp((rr - R_IN * 0.7) * 1.2, 0.0, 1.0);
+    haze += trans * hz * dt;
+  }
+
+  if (rMin < 1.5) absorbed = true;   // 进入光子球以内必被俘获
+
+  if (!absorbed && trans > 0.02 && (escaped || dot(pos, pos) > 12.25))
+    col += trans * sky(normalize(vel));
+
+  if (!absorbed) {                                                  // 解析光子环
+    float ring = exp(-max(rMin - 1.5, 0.0) / 0.055);
+    float side = L0.y / sqrt(b2 + 1.0e-6);
+    col += trans * ring
+         * mix(vec3(1.0, 0.50, 0.18), vec3(1.0, 0.93, 0.82), 0.5 + 0.5 * side)
+         * (1.0 + 0.9 * side) * 1.5;
+  }
+
+  col += vec3(1.0, 0.48, 0.16) * haze * 0.035;
+
+  // 轻微镜头光晕（以吸积盘最亮一侧为中心）
+  vec2 fd = (ndc - uFlare) * vec2(aspect, 1.0);
+  float fr2 = dot(fd, fd);
+  col += vec3(1.0, 0.72, 0.42) * (0.010 / (0.012 + fr2)) * 0.45;
+  col += vec3(0.55, 0.75, 1.0) * exp(-abs(fd.y) * 42.0) * exp(-abs(fd.x) * 1.4) * 0.045;
+
+  col *= 1.0 - 0.12 * dot(ndc, ndc);
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);   // ACES
+  col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+  col += (hash21(gl_FragCoord.xy + uFrame * 0.37) - 0.5) / 170.0;
+  outColor = vec4(col, 1.0);
+}
+`;
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || 'compile failed');
+    }
+    return s;
+  }
+
+  var prog;
+  try {
+    prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog) || 'link failed');
+    }
+  } catch (err) {
+    hud.textContent = '案例03 · 着色器错误：' + String(err && err.message).slice(0, 260);
+    if (window.console) console.error(err);
+    return;
+  }
+
+  gl.useProgram(prog);
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  var aPos = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  var U = {};
+  ['uRes', 'uTime', 'uCamPos', 'uCamMat', 'uFovX', 'uSteps', 'uFlare', 'uFrame']
+    .forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+
+  // ------------------------------------------------------------------ 相机
+  var FOVX = 0.66;
+  function norm(v) {
+    var l = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  }
+  function cross(a, b) {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+  function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+  function camera(t) {
+    var az = 0.225 + 0.38 * Math.sin(0.045 * t);        // 缓慢环绕
+    var R  = 15.2 + 1.6 * Math.sin(0.06 * t + 1.0);     // 缓慢推进/拉远
+    var el = 0.115 + 0.03 * Math.sin(0.05 * t);         // 略高于盘面
+    var pos = [R * Math.cos(az) * Math.cos(el), R * Math.sin(el), R * Math.sin(az) * Math.cos(el)];
+    var fwd = norm([-pos[0], 0.1 - pos[1], -pos[2]]);
+    var right = norm(cross(fwd, [0, 1, 0]));
+    var up = cross(right, fwd);
+    return { pos: pos, right: right, up: up, fwd: fwd, az: az };
+  }
+
+  // --------------------------------------------------------- 自适应渲染质量
+  var scale = 0.55, steps = 96;
+  var MIN_SCALE = 0.45, MIN_STEPS = 64, MAX_STEPS = 112;
+  var frames = 0, ema = 16.7, last = performance.now();
+  var badScale = 9, badUntil = 0;
+  var t0 = last;
+
+  function applySize() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+    var w = Math.max(64, Math.round(window.innerWidth * dpr * scale));
+    var h = Math.max(36, Math.round(window.innerHeight * dpr * scale));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+
+  function adapt(dt) {
+    if (frames < 2) return;                        // 跳过着色器预热帧
+    ema = ema * 0.75 + Math.min(dt, 400) * 0.25;
+    if (ema > 55) {                                // 非常慢：直接降档
+      steps = MIN_STEPS;
+      if (scale > MIN_SCALE) { badScale = scale; badUntil = frames + 45; scale = Math.max(MIN_SCALE, scale * 0.82); }
+    } else if (ema > 21) {
+      if (steps > MIN_STEPS) steps -= 4;
+      else if (scale > MIN_SCALE) { badScale = scale; badUntil = frames + 45; scale = Math.max(MIN_SCALE, scale * 0.88); }
+    } else if (ema < 17.6) {
+      if (scale < 1 && (frames > badUntil || scale * 1.08 < badScale)) scale = Math.min(1, scale * 1.08);
+      else if (scale >= 1 && steps < MAX_STEPS) steps += 2;
+    }
+  }
+
+  function draw(now) {
+    var dt = now - last; last = now;
+    adapt(dt);
+    applySize();
+
+    var t = (now - t0) / 1000;
+    var cam = camera(t);
+    var aspect = canvas.width / canvas.height;
+
+    // 吸积盘朝我们转来的一侧（多普勒增亮区）投影到屏幕，作为光晕中心
+    var P = [3.6 * Math.sin(cam.az), 0, -3.6 * Math.cos(cam.az)];
+    var v = [P[0] - cam.pos[0], P[1] - cam.pos[1], P[2] - cam.pos[2]];
+    var zc = Math.max(dot(v, cam.fwd), 1e-3);
+    var fx = dot(v, cam.right) / zc / FOVX;
+    var fy = dot(v, cam.up) / zc / FOVX * aspect;
+
+    gl.uniform2f(U.uRes, canvas.width, canvas.height);
+    gl.uniform1f(U.uTime, t);
+    gl.uniform3f(U.uCamPos, cam.pos[0], cam.pos[1], cam.pos[2]);
+    gl.uniformMatrix3fv(U.uCamMat, false, [
+      cam.right[0], cam.right[1], cam.right[2],
+      cam.up[0], cam.up[1], cam.up[2],
+      cam.fwd[0], cam.fwd[1], cam.fwd[2]
+    ]);
+    gl.uniform1f(U.uFovX, FOVX);
+    gl.uniform1i(U.uSteps, steps);
+    gl.uniform2f(U.uFlare, fx, fy);
+    gl.uniform1f(U.uFrame, frames % 1024);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    frames++;
+    if (frames % 5 === 1 || frames < 4) {
+      hud.textContent = '案例03 · 黑洞 · WebGL2 · ' + steps + ' steps · ' +
+        canvas.width + '×' + canvas.height + ' · ' + (1000 / ema).toFixed(0) + ' fps';
+    }
+  }
+
+  function loop(now) { draw(now); requestAnimationFrame(loop); }
+  draw(performance.now());
+  requestAnimationFrame(loop);
+})();
 </script>
 </body>
 </html>

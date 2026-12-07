@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>案例02 · 深海仰拍 · 座头鲸穿过银色鱼群漩涡</title>
+<style>
+  html,body{margin:0;height:100%;background:#01060c;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;left:14px;bottom:10px;font:12px/1.3 ui-monospace,Menlo,Consolas,monospace;
+       color:#bfe9f2;letter-spacing:.06em;opacity:.72;text-shadow:0 1px 2px #000;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">案例02 · WebGL2 · 0 fish</div>
+<script>
+"use strict";
+(function(){
+// ---------- config ----------
+const FISH = 1400;
+const PARTICLES = 1800;
+const W = 1600, H = 900;
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {antialias:true, alpha:false, powerPreference:'high-performance'});
+if(!gl){ document.getElementById('hud').textContent = 'WebGL2 不可用'; return; }
+
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(320, Math.floor(window.innerWidth * dpr));
+  const h = Math.max(200, Math.floor(window.innerHeight * dpr));
+  if(canvas.width !== w || canvas.height !== h){ canvas.width = w; canvas.height = h; }
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ---------- gl helpers ----------
+function sh(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)){
+    console.error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+function prog(vs, fs, attribs){
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  if(attribs) attribs.forEach((a,i)=>gl.bindAttribLocation(p, i, a));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(p));
+  return p;
+}
+function buf(data, usage){
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, usage || gl.STATIC_DRAW);
+  return b;
+}
+function ibuf(data){
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+const F32 = Float32Array;
+
+// ---------- math ----------
+function m4(){
+  return new F32([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+}
+function mul(a,b){
+  const o = new F32(16);
+  for(let c=0;c<4;c++) for(let r=0;r<4;r++){
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  }
+  return o;
+}
+function perspective(fovy, aspect, near, far){
+  const f = 1/Math.tan(fovy/2), nf = 1/(near-far), o = m4();
+  o[0]=f/aspect; o[5]=f; o[10]=(far+near)*nf; o[11]=-1; o[14]=2*far*near*nf;
+  return o;
+}
+function lookAt(e, c, u){
+  let zx=e[0]-c[0], zy=e[1]-c[1], zz=e[2]-c[2];
+  let l=Math.hypot(zx,zy,zz); zx/=l; zy/=l; zz/=l;
+  let xx=u[1]*zz-u[2]*zy, xy=u[2]*zx-u[0]*zz, xz=u[0]*zy-u[1]*zx;
+  l=Math.hypot(xx,xy,xz); xx/=l; xy/=l; xz/=l;
+  const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+  const o=m4();
+  o[0]=xx;o[1]=yx;o[2]=zx;o[4]=xy;o[5]=yy;o[6]=zy;o[8]=xz;o[9]=yz;o[10]=zz;
+  o[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);
+  o[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);
+  o[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);
+  return o;
+}
+function trs(t, rx, ry, rz, s){
+  const cx=Math.cos(rx),sx=Math.sin(rx),cy=Math.cos(ry),sy=Math.sin(ry),cz=Math.cos(rz),sz=Math.sin(rz);
+  // R = Ry * Rx * Rz
+  const m00=cy*cz+sy*sx*sz, m01=-cy*sz+sy*sx*cz, m02=sy*cx;
+  const m10=cx*sz,          m11=cx*cz,           m12=-sx;
+  const m20=-sy*cz+cy*sx*sz,m21=sy*sz+cy*sx*cz,  m22=cy*cx;
+  const o=m4();
+  o[0]=m00*s;o[1]=m10*s;o[2]=m20*s;
+  o[4]=m01*s;o[5]=m11*s;o[6]=m21*s;
+  o[8]=m02*s;o[9]=m12*s;o[10]=m22*s;
+  o[12]=t[0];o[13]=t[1];o[14]=t[2];
+  return o;
+}
+
+// noise chunk shared
+const NOISE = `
+float hash11(float p){ p = fract(p*0.1031); p *= p+33.33; p *= p+p; return fract(p); }
+float hash21(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+float vnoise(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float a=hash21(i), b=hash21(i+vec2(1,0)), c=hash21(i+vec2(0,1)), d=hash21(i+vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){
+  float s=0.0, a=0.5;
+  for(int i=0;i<3;i++){ s+=a*vnoise(p); p=p*2.03+vec2(17.3,9.1); a*=0.5; }
+  return s*1.14;
+}
+`;
+
+// =====================================================================
+// 1) BACKGROUND: water volume gradient + surface underside (Snell window) + caustics
+// =====================================================================
+const bgVS = `#version 300 es
+in vec2 aPos;
+out vec2 vUV;
+void main(){ vUV = aPos*0.5+0.5; gl_Position = vec4(aPos,0.9999,1.0); }`;
+
+const bgFS = `#version 300 es
+precision highp float;
+in vec2 vUV;
+out vec4 o;
+uniform float uTime;
+uniform vec2 uRes;
+uniform mat4 uInvVP;
+uniform vec3 uCam;
+${NOISE}
+// caustics pattern on a horizontal plane at depth
+float caust(vec2 p, float t){
+  vec2 q = p;
+  float c = 0.0;
+  float a = 1.0;
+  for(int i=0;i<3;i++){
+    q += vec2(sin(q.y*1.7+t*0.9+a), cos(q.x*1.5-t*0.7+a))*0.55;
+    c += a*abs(sin(q.x*2.1+t*0.6)*cos(q.y*2.3-t*0.5));
+    q = q*1.31+vec2(3.1,7.7);
+    a *= 0.6;
+  }
+  return c;
+}
+void main(){
+  vec2 ndc = vUV*2.0-1.0;
+  vec4 p0 = uInvVP*vec4(ndc,-1.0,1.0);
+  vec4 p1 = uInvVP*vec4(ndc, 1.0,1.0);
+  vec3 rd = normalize(p1.xyz/p1.w - p0.xyz/p0.w);
+  vec3 ro = uCam;
+  // sea surface is plane y = 0, camera below
+  float tS = (0.0 - ro.y)/max(rd.y, 1e-4);
+  vec3 surf = ro + rd*tS;
+  // water color by view elevation
+  float up = clamp(rd.y, -1.0, 1.0);
+  vec3 deep = vec3(0.004,0.020,0.045);
+  vec3 mid  = vec3(0.010,0.090,0.160);
+  vec3 top  = vec3(0.070,0.380,0.480);
+  float k = smoothstep(-0.35, 0.95, up);
+  vec3 col = mix(deep, mid, smoothstep(-0.35,0.25,up));
+  col = mix(col, top, smoothstep(0.15,0.98,up));
+  if(rd.y > 0.0){
+    float dist = length(surf.xz - ro.xz);
+    float fog = exp(-dist*0.028);
+    vec2 sp = surf.xz*0.085;
+    // surface waves
+    float w = fbm(sp*1.3 + vec2(uTime*0.18, -uTime*0.13));
+    float w2 = fbm(sp*3.1 - vec2(uTime*0.22, uTime*0.17));
+    float h = w*0.7+w2*0.3;
+    // Snell window: bright where looking up within critical angle
+    float ang = acos(clamp(rd.y,0.0,1.0));
+    float win = smoothstep(1.05, 0.30, ang);            // inside window
+    float rim = smoothstep(1.20, 0.95, ang)*smoothstep(0.55, 0.95, ang);
+    vec3 sky = mix(vec3(0.30,0.72,0.80), vec3(0.75,0.95,1.0), h);
+    // sun glints through surface
+    vec2 sunp = vec2(3.0, 2.0);
+    float sd = length(sp - sunp*0.085);
+    float sun = exp(-sd*sd*1.4);
+    // caustics light net
+    float c = caust(sp*1.9 + vec2(h*0.8), uTime*1.1);
+    c = pow(clamp(1.0-c*0.55, 0.0, 1.0), 3.0);
+    vec3 surfCol = sky*(0.35+0.65*h) + vec3(0.55,0.85,0.9)*c*0.9 + vec3(1.0,0.97,0.86)*sun*1.6;
+    surfCol += vec3(0.10,0.35,0.40)*rim*0.8;
+    surfCol *= mix(0.28, 1.0, win);
+    col = mix(col, surfCol, fog*0.92);
+  }
+  // global light shafts texture (cheap, screen-space)
+  float sh = 0.0;
+  vec2 g = vec2(ndc.x*uRes.x/uRes.y, ndc.y);
+  float ang2 = atan(g.x, g.y+0.35);
+  float r2 = length(g);
+  float beam = fbm(vec2(ang2*3.2 + uTime*0.05, uTime*0.12))*0.65 + fbm(vec2(ang2*9.0 - uTime*0.08, 3.0 + uTime*0.2))*0.35;
+  beam = smoothstep(0.38, 0.80, beam);
+  sh = beam * smoothstep(1.25, 0.15, r2) * smoothstep(-0.25, 0.25, up);
+  col += vec3(0.20,0.52,0.56)*sh*0.30;
+  col += vec3(0.03,0.10,0.14)*k*0.4;
+  // darker toward the abyss, brighter toward the surface
+  col *= mix(0.42, 1.0, smoothstep(-0.75, 0.25, up));
+  // vignette
+  float v = 1.0 - dot(ndc,ndc)*0.28;
+  col *= clamp(v,0.0,1.0);
+  o = vec4(pow(max(col,0.0), vec3(0.92)), 1.0);
+}`;
+
+// =====================================================================
+// 2) GOD RAYS: additive cones from surface, noise modulated (cheap, no marching)
+// =====================================================================
+const rayVS = `#version 300 es
+in vec3 aPos;      // local quad: x in [-1,1] (width), y in [0,1] (length down)
+in vec4 aParam;    // x: base x, y: base z, z: width, w: phase
+uniform mat4 uVP;
+uniform float uTime;
+uniform float uSurfY;
+uniform float uBotY;
+out vec2 vL;
+out float vPh;
+out float vLen;
+void main(){
+  float sway = sin(uTime*0.35 + aParam.w*6.283)*0.9;
+  float sx = sin(uTime*0.21 + aParam.w*12.0);
+  vec3 base = vec3(aParam.x + sway, uSurfY, aParam.y + sx);
+  float len = uSurfY - uBotY;
+  // rays lean toward camera-forward direction
+  vec3 dir = normalize(vec3(-base.x*0.045 + sway*0.03, -1.0, -base.z*0.045));
+  vec3 p = base + dir*(aPos.y*len);
+  vec3 side = normalize(cross(dir, vec3(0.0,0.0,1.0)));
+  float widen = aParam.z*(0.45 + aPos.y*1.9);
+  p += side*aPos.x*widen;
+  vL = vec2(aPos.x, aPos.y);
+  vPh = aParam.w;
+  vLen = len;
+  gl_Position = uVP*vec4(p,1.0);
+}`;
+const rayFS = `#version 300 es
+precision highp float;
+in vec2 vL;
+in float vPh;
+in float vLen;
+out vec4 o;
+uniform float uTime;
+${NOISE}
+void main(){
+  float edge = 1.0 - smoothstep(0.15, 1.0, abs(vL.x));
+  float along = smoothstep(0.0, 0.08, vL.y) * (1.0 - smoothstep(0.30, 0.95, vL.y));
+  float n = fbm(vec2(vL.x*2.2 + vPh*40.0, vL.y*3.0 - uTime*0.25));
+  float streak = 0.55 + 0.45*sin(vL.x*9.0 + vPh*30.0 + uTime*0.4);
+  float a = edge*along*(0.35+0.65*n)*streak;
+  a *= 0.5 + 0.5*sin(uTime*0.5 + vPh*20.0);
+  o = vec4(vec3(0.22,0.62,0.66)*a*0.33, 1.0);
+}`;
+
+// =====================================================================
+// 3) WHALE: procedural body (tube with profile) + flukes + pectoral fins
+// =====================================================================
+// Build a lofted body along +X axis: nose at x=+1 (head), tail at x=-1
+function buildWhale(){
+  const SEG = 64, RAD = 28;
+  const pos = [], nor = [], idx = [];
+  const profile = function(u){ // u: 0 head tip -> 1 tail tip
+    // humpback: blunt-ish head, widest ~1/3 back, long taper to a thin peduncle
+    const r = Math.pow(Math.sin(Math.PI*Math.pow(u,0.70)), 0.9);
+    const belly = 1.0 + 0.16*Math.exp(-Math.pow((u-0.30)/0.2,2));
+    return Math.max(r*belly, 0.0);
+  };
+  const halfH = function(u){ return 0.25*profile(u); };       // vertical radius
+  const halfW = function(u){ return 0.24*profile(u); };       // horizontal radius
+  const yOff  = function(u){ return 0.05*Math.sin(u*Math.PI) - 0.03*Math.pow(u,3.0); };
+  for(let i=0;i<=SEG;i++){
+    const u = i/SEG;
+    const x = 1.0 - 2.0*u;
+    const ry = halfH(u), rz = halfW(u), yo = yOff(u);
+    for(let j=0;j<=RAD;j++){
+      const a = j/RAD*Math.PI*2;
+      const cy = Math.cos(a), sy = Math.sin(a);
+      // flatten belly a bit, slight dorsal ridge
+      let py = cy*ry, pz = sy*rz;
+      if(cy<0) py *= 0.92;
+      if(cy>0.8) pz *= 0.86;
+      pos.push(x, py+yo, pz);
+      // approximate normal
+      const ny = cy/Math.max(ry,1e-3), nz = sy/Math.max(rz,1e-3);
+      let nx = 0.0;
+      const d = 0.01;
+      const dx = -(halfH(Math.min(u+d,1)) - halfH(Math.max(u-d,0)))/(2*d);
+      nx = -dx*0.25;
+      let l = Math.hypot(nx, ny, nz)||1;
+      nor.push(nx/l, ny/l, nz/l);
+    }
+  }
+  const row = RAD+1;
+  for(let i=0;i<SEG;i++) for(let j=0;j<RAD;j++){
+    const a=i*row+j, b=a+row, c=a+1, d=b+1;
+    idx.push(a,b,c, c,b,d);
+  }
+  // flukes: two flat lobes at tail
+  const baseV = pos.length/3;
+  const FU = 14, FV = 6;
+  for(let side=-1; side<=1; side+=2){
+    for(let i=0;i<=FU;i++){
+      const u=i/FU;                       // span outward
+      for(let j=0;j<=FV;j++){
+        const v=j/FV;                     // chord
+        const chord = 0.44*(1.0-u*0.50)*(0.40+0.60*Math.sin(Math.PI*Math.min(u*1.05,1.0)));
+        const sweep = -0.26*u - 0.08*u*u;
+        const x = -1.0 + sweep - (v-0.5)*chord;
+        const z = side*(0.03 + u*0.66);
+        const y = 0.0 + 0.03*Math.sin(v*Math.PI)*(1.0-u);
+        pos.push(x, y, z);
+        nor.push(0,1,0);
+      }
+    }
+  }
+  const frow = FV+1;
+  for(let s=0;s<2;s++){
+    const off = baseV + s*(FU+1)*frow;
+    for(let i=0;i<FU;i++) for(let j=0;j<FV;j++){
+      const a=off+i*frow+j, b=a+frow, c=a+1, d=b+1;
+      idx.push(a,b,c, c,b,d);
+    }
+  }
+  // pectoral fins (long, humpback signature)
+  const baseP = pos.length/3;
+  const PU = 16, PV = 7;
+  for(let side=-1; side<=1; side+=2){
+    for(let i=0;i<=PU;i++){
+      const u=i/PU;
+      for(let j=0;j<=PV;j++){
+        const v=j/PV;
+        const chord = 0.30*(1.0-u*0.45)*(0.45+0.55*Math.sin(Math.PI*Math.min(u*1.02+0.05,1.0)));
+        const span = u*0.78;
+        // root at x=0.28, z=+-0.20, pointing outward/back/down
+        const x = 0.28 - 0.26*u - (v-0.5)*chord;
+        const y = -0.06 - 0.14*u + 0.02*Math.sin(v*Math.PI)*(1.0-u);
+        const z = side*(0.20 + span*0.78);
+        pos.push(x,y,z);
+        nor.push(0,1,0);
+      }
+    }
+  }
+  const prow = PV+1;
+  for(let s=0;s<2;s++){
+    const off = baseP + s*(PU+1)*prow;
+    for(let i=0;i<PU;i++) for(let j=0;j<PV;j++){
+      const a=off+i*prow+j, b=a+prow, c=a+1, d=b+1;
+      idx.push(a,b,c, c,b,d);
+    }
+  }
+  // dorsal fin (small hump)
+  const baseD = pos.length/3;
+  const DU = 8, DV = 5;
+  for(let i=0;i<=DU;i++){
+    const u=i/DU;
+    for(let j=0;j<=DV;j++){
+      const v=j/DV;
+      const h = u*0.08;
+      const x = -0.42 - 0.16*u - v*0.14*(1.0-u*0.4);
+      const y = 0.19 + h;
+      const z = (v-0.5)*0.03*(1.0-u);
+      pos.push(x,y,z); nor.push(0,0,1);
+    }
+  }
+  const drow = DV+1;
+  for(let i=0;i<DU;i++) for(let j=0;j<DV;j++){
+    const a=baseD+i*drow+j, b=a+drow, c=a+1, d=b+1;
+    idx.push(a,b,c, c,b,d);
+  }
+  return {pos:new F32(pos), nor:new F32(nor), idx:new Uint16Array(idx)};
+}
+
+// per-vertex body-space u coordinate stored as attribute for swim deformation
+const whaleVS = `#version 300 es
+in vec3 aPos;
+in vec3 aNor;
+uniform mat4 uVP;
+uniform mat4 uModel;
+uniform float uTime;
+out vec3 vWPos;
+out vec3 vWNor;
+out vec3 vLPos;
+void main(){
+  vec3 p = aPos;
+  // swim: tail beat in Y, travelling wave; stronger toward tail
+  float u = clamp(0.5 - p.x*0.5, 0.0, 1.0);   // 0 head .. 1 tail
+  float amp = 0.02 + 0.30*pow(u, 2.1);
+  float ph = uTime*1.15;
+  float wave = sin(ph - u*2.6);
+  float dwave = cos(ph - u*2.6);
+  p.y += amp*wave;
+  // slight body yaw roll
+  p.z += 0.06*u*u*sin(ph*0.5 + 1.0);
+  // pectoral fins flap slowly (parts far in z and below)
+  float fin = smoothstep(0.45, 1.0, abs(p.z)) * step(p.y, 0.02);
+  p.y += fin*0.14*sin(ph*0.5 + 0.8)*smoothstep(0.35,1.3,abs(p.z));
+  vec4 wp = uModel*vec4(p,1.0);
+  vWPos = wp.xyz;
+  vLPos = aPos;
+  vec3 n = aNor;
+  n.y -= amp*dwave*0.9;
+  n = normalize(mat3(uModel)*n);
+  vWNor = n;
+  gl_Position = uVP*wp;
+}`;
+const whaleFS = `#version 300 es
+precision highp float;
+in vec3 vWPos;
+in vec3 vWNor;
+in vec3 vLPos;
+out vec4 o;
+uniform vec3 uCam;
+uniform float uTime;
+uniform vec3 uSunDir;
+${NOISE}
+void main(){
+  vec3 n = normalize(vWNor);
+  if(!gl_FrontFacing) n = -n;
+  vec3 v = normalize(uCam - vWPos);
+  // top-lit by surface light: light comes from above
+  float top = clamp(n.y*0.5+0.5, 0.0, 1.0);
+  float ndl = max(dot(n, uSunDir), 0.0);
+  // underside is dark; add bounce from below (very dim)
+  vec3 base = vec3(0.045,0.090,0.120);
+  // belly lighter (ventral pleats)
+  float belly = smoothstep(0.02, -0.15, vLPos.y);
+  base = mix(base, vec3(0.14,0.22,0.26), belly*0.8);
+  // pleat grooves
+  float pl = sin(vLPos.z*90.0)*0.5+0.5;
+  base *= mix(1.0, 0.80+0.20*pl, belly*smoothstep(0.6,0.1,vLPos.x));
+  // caustics on back
+  vec2 cp = vWPos.xz*0.9 + vWPos.y*0.2;
+  float c = fbm(cp*1.6 + vec2(uTime*0.35, -uTime*0.25));
+  c = smoothstep(0.45, 0.85, c);
+  float depthAtt = exp(-max(-vWPos.y,0.0)*0.06);
+  vec3 lit = base*(0.42 + 1.2*ndl*depthAtt) + vec3(0.16,0.42,0.46)*c*top*depthAtt*0.9;
+  // rim light from bright surface behind
+  float rim = pow(1.0 - max(dot(n,v),0.0), 2.2);
+  lit += vec3(0.30,0.78,0.86)*rim*1.05;
+  // spec
+  vec3 h = normalize(uSunDir + v);
+  lit += vec3(0.5,0.8,0.85)*pow(max(dot(n,h),0.0), 28.0)*0.25*depthAtt;
+  // water fog toward camera
+  float d = length(uCam - vWPos);
+  vec3 fogCol = vec3(0.012,0.075,0.130);
+  float fog = 1.0 - exp(-d*0.030);
+  vec3 col = mix(lit, fogCol, fog*0.85);
+  o = vec4(col, 1.0);
+}`;
+
+// =====================================================================
+// 4) FISH SCHOOL: instanced, analytic vortex orbits in vertex shader
+// =====================================================================
+const fishVS = `#version 300 es
+in vec3 aPos;     // fish body local: x in [-0.5,0.5] (nose +), y thickness, z width
+in vec4 aSeed;    // per-instance
+uniform mat4 uVP;
+uniform float uTime;
+uniform vec3 uCenter;
+uniform vec3 uWhale;
+uniform float uWhaleR;
+out vec3 vN;
+out vec3 vW;
+out float vFlash;
+void main(){
+  float s1 = aSeed.x, s2 = aSeed.y, s3 = aSeed.z, s4 = aSeed.w;
+  // vortex params
+  float ring = 5.0 + 13.0*pow(s1, 0.75);            // ring radius
+  float band = (s2-0.5)*3.4;                        // vertical band
+  float ang0 = s3*6.2831853;
+  float speed = (1.9 + 1.4*s4) / ring * 5.2;        // inner faster
+  float a = ang0 + uTime*speed;
+  // spiral breathing
+  float breathe = 1.0 + 0.07*sin(uTime*0.5 + s1*10.0);
+  float r = ring*breathe + 0.5*sin(uTime*0.8 + s3*20.0);
+  vec3 c = uCenter + vec3(cos(a)*r, band + 0.8*sin(a*2.0+s2*6.0), sin(a)*r);
+  // tangent (direction of travel)
+  vec3 tan = normalize(vec3(-sin(a), 0.0, cos(a)));
+  // flee the whale: push outward from whale position
+  vec3 dw = c - uWhale;
+  float dd = length(dw);
+  float push = smoothstep(uWhaleR, uWhaleR*0.35, dd);
+  vec3 away = normalize(dw + vec3(0.0,0.001,0.0));
+  c += away*push*2.6;
+  tan = normalize(tan + away*push*1.4);
+  // frame
+  vec3 upv = normalize(vec3(0.0,1.0,0.0) + 0.25*vec3(sin(s2*9.0),0.0,cos(s2*9.0)));
+  vec3 side = normalize(cross(upv, tan));
+  vec3 up = cross(tan, side);
+  float sc = 0.20 + 0.15*s4;
+  // tail wiggle
+  vec3 lp = aPos;
+  float wig = sin(uTime*(9.0+4.0*s1) + s3*30.0 - lp.x*4.0)*0.10*(0.5-lp.x);
+  lp.z += wig;
+  vec3 wp = c + (tan*lp.x*2.4 + up*lp.y*1.2 + side*lp.z*0.55)*sc;
+  vec3 nl = vec3(0.0, lp.y*3.0, lp.z*6.0);
+  vN = normalize(tan*nl.x + up*nl.y + side*nl.z);
+  vW = wp;
+  // flash when turning (silver shimmer)
+  vFlash = 0.5+0.5*sin(uTime*(1.7+2.0*s2) + s1*40.0);
+  gl_Position = uVP*vec4(wp,1.0);
+}`;
+const fishFS = `#version 300 es
+precision highp float;
+in vec3 vN;
+in vec3 vW;
+in float vFlash;
+out vec4 o;
+uniform vec3 uCam;
+uniform vec3 uSunDir;
+uniform float uTime;
+void main(){
+  vec3 n = normalize(vN);
+  vec3 v = normalize(uCam - vW);
+  // silver: strong fresnel-like reflection of bright surface
+  float f = pow(1.0 - abs(dot(n,v)), 1.2);
+  float top = clamp(n.y*0.5+0.5, 0.0, 1.0);
+  vec3 silver = mix(vec3(0.52,0.68,0.76), vec3(0.92,0.98,1.0), top);
+  vec3 col = silver*(0.48 + 0.52*f) + vec3(1.0)*vFlash*f*0.65;
+  // spec glint
+  vec3 h = normalize(uSunDir + v);
+  col += vec3(1.0,1.0,0.95)*pow(max(dot(n,h),0.0), 18.0)*1.0;
+  float d = length(uCam - vW);
+  vec3 fogCol = vec3(0.030,0.150,0.200);
+  float fog = 1.0 - exp(-d*0.016);
+  col = mix(col, fogCol, fog*0.75);
+  o = vec4(col, 1.0);
+}`;
+
+// =====================================================================
+// 5) MARINE SNOW particles
+// =====================================================================
+const snowVS = `#version 300 es
+in vec2 aQuad;
+in vec4 aSeed;
+uniform mat4 uVP;
+uniform float uTime;
+uniform vec3 uCam;
+uniform float uPx;
+uniform float uH;
+out vec2 vQ;
+out float vA;
+void main(){
+  float s1=aSeed.x, s2=aSeed.y, s3=aSeed.z, s4=aSeed.w;
+  vec3 p;
+  // drifting box around camera
+  vec3 box = vec3(46.0, 30.0, 46.0);
+  vec3 base = vec3(s1, s2, s3)*box;
+  base += vec3(sin(uTime*0.13+s4*6.28)*1.2, -uTime*(0.10+0.12*s4), cos(uTime*0.11+s1*6.28)*1.2);
+  base += uCam;
+  p = mod(base, box) - box*0.5 + uCam;
+  // push into camera-forward hemisphere
+  vec4 cp = uVP*vec4(p,1.0);
+  float dist = length(p - uCam);
+  vA = (0.25 + 0.75*s4) * smoothstep(30.0, 8.0, dist) * smoothstep(1.5, 4.5, dist);
+  float size = clamp((0.05 + 0.09*s1) * uPx / max(cp.w, 1.0), 1.0, 12.0);
+  vQ = aQuad;
+  gl_Position = cp + vec4(aQuad*size*(2.0/uH)*cp.w, 0.0, 0.0);
+}`;
+const snowFS = `#version 300 es
+precision highp float;
+in vec2 vQ;
+in float vA;
+out vec4 o;
+void main(){
+  float r = dot(vQ,vQ);
+  if(r>1.0) discard;
+  float a = (1.0-r);
+  o = vec4(vec3(0.62,0.90,0.95)*a*a*vA*0.55, 1.0);
+}`;
+
+// ---------- geometry buffers ----------
+const quadBuf = buf(new F32([-1,-1, 1,-1, -1,1, 1,1]));
+const triBuf = buf(new F32([-1,-1, 3,-1, -1,3]));
+
+// rays: N quads
+const RAYS = 26;
+const rayData = new F32(RAYS*6*3);
+const rayParam = new F32(RAYS*6*4);
+(function(){
+  // deterministic pseudo-random
+  let seed = 1337;
+  const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
+  const q = [[-1,0],[1,0],[-1,1],[1,1]];
+  const idx = [0,1,2, 2,1,3];
+  for(let i=0;i<RAYS;i++){
+    const a = rnd()*Math.PI*2, r = 4 + rnd()*26;
+    const bx = Math.cos(a)*r, bz = Math.sin(a)*r*0.9 - 6.0;
+    const w = 1.2 + rnd()*2.6;
+    const ph = rnd();
+    for(let k=0;k<6;k++){
+      const o=(i*6+k);
+      rayData[o*3+0]=q[idx[k]][0]; rayData[o*3+1]=q[idx[k]][1]; rayData[o*3+2]=0;
+      rayParam[o*4+0]=bx; rayParam[o*4+1]=bz; rayParam[o*4+2]=w; rayParam[o*4+3]=ph;
+    }
+  }
+})();
+
+// fish body: small spindle, 8 segments
+const fishGeo = (function(){
+  const pos=[], idx=[];
+  const SEG=8, R=5;
+  for(let i=0;i<=SEG;i++){
+    const u=i/SEG;                       // 0 nose -> 1 tail
+    const x = 0.5 - u;                   // nose at +0.5
+    const prof = Math.pow(Math.sin(Math.PI*Math.pow(u,0.7)), 0.8);
+    const ry = 0.20*prof + (u>0.82?0.10*(u-0.82)/0.18:0.0);  // tail fin flare
+    const rz = 0.085*prof + (u>0.82?0.02:0.0);
+    for(let j=0;j<=R;j++){
+      const a=j/R*Math.PI*2;
+      pos.push(x, Math.cos(a)*ry, Math.sin(a)*rz);
+    }
+  }
+  const row=R+1;
+  for(let i=0;i<SEG;i++) for(let j=0;j<R;j++){
+    const a=i*row+j,b=a+row,c=a+1,d=b+1;
+    idx.push(a,b,c,c,b,d);
+  }
+  return {pos:new F32(pos), idx:new Uint16Array(idx)};
+})();
+
+const fishSeed = new F32(FISH*4);
+(function(){
+  let seed = 424242;
+  const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
+  for(let i=0;i<FISH*4;i++) fishSeed[i]=rnd();
+})();
+
+const snowSeed = new F32(PARTICLES*4);
+(function(){
+  let seed = 99991;
+  const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
+  for(let i=0;i<PARTICLES*4;i++) snowSeed[i]=rnd();
+})();
+
+// ---------- programs ----------
+const pBG = prog(bgVS, bgFS, ['aPos']);
+const pRay = prog(rayVS, rayFS, ['aPos','aParam']);
+const pWhale = prog(whaleVS, whaleFS, ['aPos','aNor']);
+const pFish = prog(fishVS, fishFS, ['aPos','aSeed']);
+const pSnow = prog(snowVS, snowFS, ['aQuad','aSeed']);
+
+function U(p, n){ return gl.getUniformLocation(p, n); }
+
+// ---------- VAOs ----------
+const vaoBG = gl.createVertexArray();
+gl.bindVertexArray(vaoBG);
+gl.bindBuffer(gl.ARRAY_BUFFER, triBuf);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+const vaoRay = gl.createVertexArray();
+gl.bindVertexArray(vaoRay);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(rayData));
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(rayParam));
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);
+
+// whale
+const whale = buildWhale();
+const vaoWhale = gl.createVertexArray();
+gl.bindVertexArray(vaoWhale);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(whale.pos));
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(whale.nor));
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,3,gl.FLOAT,false,0,0);
+ibuf(whale.idx);
+
+// fish
+const vaoFish = gl.createVertexArray();
+gl.bindVertexArray(vaoFish);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(fishGeo.pos));
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+ibuf(fishGeo.idx);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(fishSeed));
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);
+gl.vertexAttribDivisor(1,1);
+
+// snow
+const vaoSnow = gl.createVertexArray();
+gl.bindVertexArray(vaoSnow);
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER, buf(snowSeed));
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);
+gl.vertexAttribDivisor(1,1);
+gl.bindVertexArray(null);
+
+// ---------- scene ----------
+const camPos = [0, -22, 0];
+const vortex = [0, -9.0, -19];
+const surfY = 0, botY = -27;
+const sunDir = (function(){ const v=[0.25,0.93,0.28]; const l=Math.hypot(v[0],v[1],v[2]); return [v[0]/l,v[1]/l,v[2]/l]; })();
+let whalePos = [0,-9,-10];
+const hud = document.getElementById('hud');
+hud.textContent = '案例02 · WebGL2 · ' + FISH + ' fish · 座头鲸 · 仰拍';
+
+let t0 = performance.now(), frames = 0, lastFps = t0;
+function frame(now){
+  const t = (now - t0)/1000;
+  const aspect = canvas.width/canvas.height;
+  const fov = 62*Math.PI/180;
+  const proj = perspective(fov, aspect, 0.2, 220);
+  // camera on seabed looking up, slight slow drift
+  const cp = [Math.sin(t*0.11)*0.8, -22 + Math.sin(t*0.17)*0.4, Math.cos(t*0.09)*0.8];
+  camPos[0]=cp[0]; camPos[1]=cp[1]; camPos[2]=cp[2];
+  const tgt = [0, -9.5 + Math.sin(t*0.13)*0.3, -18];
+  const view = lookAt(cp, tgt, [0,1,0]);
+  const vp = mul(proj, view);
+
+  // invert vp (general 4x4 inverse)
+  const inv = (function(m){
+    const o = new F32(16);
+    const a00=m[0],a01=m[1],a02=m[2],a03=m[3],a10=m[4],a11=m[5],a12=m[6],a13=m[7],
+          a20=m[8],a21=m[9],a22=m[10],a23=m[11],a30=m[12],a31=m[13],a32=m[14],a33=m[15];
+    const b00=a00*a11-a01*a10,b01=a00*a12-a02*a10,b02=a00*a13-a03*a10,b03=a01*a12-a02*a11,
+          b04=a01*a13-a03*a11,b05=a02*a13-a03*a12,b06=a20*a31-a21*a30,b07=a20*a32-a22*a30,
+          b08=a20*a33-a23*a30,b09=a21*a32-a22*a31,b10=a21*a33-a23*a31,b11=a22*a33-a23*a32;
+    let det=b00*b11-b01*b10+b02*b09+b03*b08-b04*b07+b05*b06;
+    det = det? 1/det : 0;
+    o[0]=(a11*b11-a12*b10+a13*b09)*det; o[1]=(a02*b10-a01*b11-a03*b09)*det;
+    o[2]=(a31*b05-a32*b04+a33*b03)*det; o[3]=(a22*b04-a21*b05-a23*b03)*det;
+    o[4]=(a12*b08-a10*b11-a13*b07)*det; o[5]=(a00*b11-a02*b08+a03*b07)*det;
+    o[6]=(a32*b02-a30*b05-a33*b01)*det; o[7]=(a20*b05-a22*b02+a23*b01)*det;
+    o[8]=(a10*b10-a11*b08+a13*b06)*det; o[9]=(a01*b08-a00*b10-a03*b06)*det;
+    o[10]=(a30*b04-a31*b02+a33*b00)*det; o[11]=(a21*b02-a20*b04-a23*b00)*det;
+    o[12]=(a11*b07-a10*b09-a12*b06)*det; o[13]=(a00*b09-a01*b07+a02*b06)*det;
+    o[14]=(a31*b01-a30*b03-a32*b00)*det; o[15]=(a20*b03-a21*b01+a22*b00)*det;
+    return o;
+  })(vp);
+
+  // whale path: wide slow ellipse that threads the vortex, always in frame
+  const wA = t*0.17 + 1.2;
+  const wcx = 0.0, wcz = -20.5, wrx = 12.0, wrz = 6.8;
+  const wpx = wcx + wrx*Math.cos(wA);
+  const wpz = wcz + wrz*Math.sin(wA);
+  const wpy = -9.2 + 1.3*Math.sin(wA*2.0 + 0.5);
+  const wtx = -wrx*Math.sin(wA), wtz = wrz*Math.cos(wA);
+  whalePos = [wpx, wpy, wpz];
+  // model nose is +X; rotate so +X follows the tangent
+  const wyaw = Math.atan2(-wtz, wtx);
+  const model = trs(whalePos, 0.05*Math.sin(t*0.4), wyaw, 0.09*Math.sin(t*0.3), 7.0);
+
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  gl.disable(gl.CULL_FACE);
+
+  // 1. background
+  gl.useProgram(pBG);
+  gl.uniformMatrix4fv(U(pBG,'uVP'), false, vp);
+  gl.uniformMatrix4fv(U(pBG,'uInvVP'), false, inv);
+  gl.uniform3fv(U(pBG,'uCam'), cp);
+  gl.uniform1f(U(pBG,'uTime'), t);
+  gl.uniform2f(U(pBG,'uRes'), canvas.width, canvas.height);
+  gl.bindVertexArray(vaoBG);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+
+  // 2. god rays (additive)
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(pRay);
+  gl.uniformMatrix4fv(U(pRay,'uVP'), false, vp);
+  gl.uniform1f(U(pRay,'uTime'), t);
+  gl.uniform1f(U(pRay,'uSurfY'), surfY);
+  gl.uniform1f(U(pRay,'uBotY'), botY);
+  gl.bindVertexArray(vaoRay);
+  gl.drawArrays(gl.TRIANGLES,0,RAYS*6);
+  gl.disable(gl.BLEND);
+
+  // 3. opaque: whale then fish (depth)
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(pWhale);
+  gl.uniformMatrix4fv(U(pWhale,'uVP'), false, vp);
+  gl.uniformMatrix4fv(U(pWhale,'uModel'), false, model);
+  gl.uniform1f(U(pWhale,'uTime'), t);
+  gl.uniform3fv(U(pWhale,'uCam'), cp);
+  gl.uniform3fv(U(pWhale,'uSunDir'), sunDir);
+  gl.bindVertexArray(vaoWhale);
+  gl.drawElements(gl.TRIANGLES, whale.idx.length, gl.UNSIGNED_SHORT, 0);
+
+  gl.useProgram(pFish);
+  gl.uniformMatrix4fv(U(pFish,'uVP'), false, vp);
+  gl.uniform1f(U(pFish,'uTime'), t);
+  gl.uniform3fv(U(pFish,'uCenter'), vortex);
+  gl.uniform3fv(U(pFish,'uWhale'), whalePos);
+  gl.uniform1f(U(pFish,'uWhaleR'), 9.5);
+  gl.uniform3fv(U(pFish,'uCam'), cp);
+  gl.uniform3fv(U(pFish,'uSunDir'), sunDir);
+  gl.bindVertexArray(vaoFish);
+  gl.drawElementsInstanced(gl.TRIANGLES, fishGeo.idx.length, gl.UNSIGNED_SHORT, 0, FISH);
+
+  // 4. marine snow (additive, no depth write)
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.depthMask(false);
+  gl.useProgram(pSnow);
+  gl.uniformMatrix4fv(U(pSnow,'uVP'), false, vp);
+  gl.uniform1f(U(pSnow,'uTime'), t);
+  gl.uniform3fv(U(pSnow,'uCam'), cp);
+  gl.uniform1f(U(pSnow,'uPx'), canvas.height*0.83);
+  gl.uniform1f(U(pSnow,'uH'), canvas.height);
+  gl.bindVertexArray(vaoSnow);
+  gl.drawArraysInstanced(gl.TRIANGLES,0,6,PARTICLES);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  frames++;
+  if(now - lastFps > 1000){
+    const fps = frames*1000/(now-lastFps);
+    hud.textContent = '案例02 · WebGL2 · ' + FISH + ' fish · 座头鲸 · 仰拍 · ' + fps.toFixed(0) + ' fps';
+    frames = 0; lastFps = now;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

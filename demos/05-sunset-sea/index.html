@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>05 · 日落海面 — Gerstner 波 + 帆船浮力耦合</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d1c; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; }
+  #hud {
+    position: fixed; left: 14px; bottom: 10px;
+    font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    color: rgba(255, 236, 214, .84);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .65);
+    letter-spacing: .02em; pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">案例05 · WebGL2 · Gerstner×10 · 帆船×5 · 3 passes</div>
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('c');
+const hud = document.getElementById('hud');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { hud.textContent = '案例05 · WebGL2 不可用'; return; }
+
+/* ------------------------------------------------------------------ *
+ * 1. 波参数（JS 与 GLSL 共用同一份数据）
+ *    [波长 m, 传播方向角(相对 +z), 振幅 m, 陡度]
+ * ------------------------------------------------------------------ */
+const DEFS = [
+  [68.0, -18, 0.500, 0.95],
+  [41.0,  14, 0.340, 0.90],
+  [26.0, -38, 0.220, 0.85],
+  [17.0,  32, 0.150, 0.80],
+  [11.0,  -6, 0.100, 0.75],
+  [ 7.3,  52, 0.066, 0.70],
+  [ 4.8, -27, 0.043, 0.65],
+  [ 3.1,  19, 0.028, 0.60],
+  [ 2.0, -61, 0.018, 0.55],
+  [ 1.3,  41, 0.012, 0.50],
+];
+const NW = DEFS.length;
+const G = 9.81;
+const waves = DEFS.map(([lam, deg, a, s], i) => {
+  const r = deg * Math.PI / 180;
+  const k = 2 * Math.PI / lam;
+  // GPU Gems: Q_i = steepness / (k_i * A_i * N)  ->  Σ Q_i k_i A_i = mean(steepness) < 1，不自交
+  return { lam, dx: Math.sin(r), dz: Math.cos(r), k, a, q: s / (k * a * NW), w: Math.sqrt(G * k), ph0: i * 1.7 };
+});
+const f6 = v => v.toFixed(6);
+const WAVE_GLSL = `
+const vec4 W[${NW}] = vec4[${NW}](${waves.map(w => `vec4(${f6(w.dx)},${f6(w.dz)},${f6(w.k)},${f6(w.a)})`).join(',')});
+const vec3 WP[${NW}] = vec3[${NW}](${waves.map(w => `vec3(${f6(w.q)},${f6(w.w)},${f6(w.lam)})`).join(',')});
+`;
+
+/* ------------------------------------------------------------------ *
+ * 2. 着色器
+ * ------------------------------------------------------------------ */
+const COMMON = `
+uniform float uTime;
+const vec3 SUN = vec3(0.0, 0.0384, -0.99926);   // 仰角约 2.2°，贴着海平线
+const vec3 SUNCOL = vec3(1.0, 0.56, 0.22);
+
+float hash21(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+             mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm3(vec2 p){
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 3; i++) { s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 3.7); a *= 0.5; }
+  return s;
+}
+float fbm4(vec2 p){
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 3.7); a *= 0.5; }
+  return s;
+}
+
+// 夕阳天空：地平线橙 -> 品红 -> 天顶深蓝紫；朝太阳方位更暖
+vec3 skyGradient(vec3 rd){
+  float y = max(rd.y, 0.0);
+  vec2 h = normalize(rd.xz + vec2(1e-5, 0.0));
+  float az = max(dot(h, normalize(SUN.xz)), 0.0);
+  float mu = max(dot(rd, SUN), 0.0);
+  vec3 hor = mix(vec3(0.50, 0.29, 0.38), vec3(1.22, 0.50, 0.15), az * az);
+  vec3 mid = mix(vec3(0.27, 0.21, 0.45), vec3(0.78, 0.25, 0.42), az * az);
+  vec3 zen = vec3(0.055, 0.085, 0.25);
+  vec3 col = mix(hor, mid, smoothstep(0.0, 0.20, y));
+  col = mix(col, zen, smoothstep(0.10, 0.70, y));
+  col += vec3(1.0, 0.42, 0.12) * pow(mu, 6.0) * 0.50;
+  col += vec3(1.0, 0.70, 0.32) * pow(mu, 48.0) * 0.80;
+  return col;
+}
+
+vec3 tonemap(vec3 c){
+  c = 1.0 - exp(-c * 1.25);
+  return pow(c, vec3(0.4545));
+}
+`;
+
+const SKY_VS = `#version 300 es
+out vec2 vNdc;
+void main(){
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+  vNdc = p;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const SKY_FS = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+uniform vec3 uCamF, uCamR, uCamU;
+uniform vec2 uTan;
+out vec4 outColor;
+${COMMON}
+// 程序化云层：平面投影 + fbm；朝太阳方向的边缘被逆光镶金边
+vec3 applyClouds(vec3 col, vec3 rd, out float cov){
+  cov = 0.0;
+  if (rd.y <= 0.003) return col;
+  float mu = max(dot(rd, SUN), 0.0);
+  vec2 uv = rd.xz / (rd.y + 0.11);
+  vec2 wind = vec2(uTime * 0.008, uTime * 0.003);
+  vec2 p1 = uv * vec2(0.20, 0.40) + wind + vec2(3.1, 1.7);
+  float d1 = fbm4(p1);
+  vec2 p2 = uv * vec2(0.52, 1.00) + wind * 1.7 + vec2(9.2, 4.4);
+  float d2 = fbm4(p2);
+  float dens = d1 * 0.66 + d2 * 0.34;
+  vec2 sd = normalize(SUN.xz);
+  float d1s = fbm4(p1 + sd * vec2(0.35));
+  float rim = smoothstep(0.0, 0.14, d1 - d1s);
+  cov = smoothstep(0.50, 0.70, dens) * smoothstep(0.003, 0.06, rd.y);
+  float under = pow(mu, 2.5);
+  vec3 body = mix(vec3(0.17, 0.12, 0.24), vec3(0.50, 0.20, 0.26), under * 0.7);
+  vec3 c = body + vec3(1.55, 0.70, 0.20) * rim * (0.30 + 1.25 * pow(mu, 3.0));
+  c += vec3(1.0, 0.40, 0.26) * (1.0 - smoothstep(0.50, 0.60, dens)) * pow(mu, 4.0) * 0.9;
+  return mix(col, c, cov * 0.92);
+}
+void main(){
+  vec3 rd = normalize(uCamF + vNdc.x * uTan.x * uCamR + vNdc.y * uTan.y * uCamU);
+  vec3 col = skyGradient(rd);
+  float cov = 0.0;
+  col = applyClouds(col, rd, cov);
+  float mu = dot(rd, SUN);
+  float disk = smoothstep(0.99905, 0.99938, mu) * (1.0 - cov * 0.75);
+  col = mix(col, vec3(1.0, 0.25, 0.05) * 3.2, disk);
+  outColor = vec4(tonemap(col), 1.0);
+}`;
+
+const OCEAN_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 aUV;
+uniform mat4 uViewProj;
+uniform vec3 uCam;
+uniform float uTime;
+uniform float uWedge;
+uniform float uRowScale;
+out vec3 vWorld;
+out vec3 vNormal;
+out float vJ;
+out float vH;
+#define NEAR 3.0
+#define FAR 2600.0
+#define ROWS 256.0
+const int N = ${NW};
+${WAVE_GLSL}
+void main(){
+  // 投影网格：以相机为顶点的扇形楔，距离按对数分布
+  float D = NEAR * pow(FAR / NEAR, aUV.y);
+  float phi = (aUV.x - 0.5) * uWedge;
+  vec2 xz = uCam.xz + D * vec2(sin(phi), -cos(phi));
+  float spacing = D * (uRowScale - 1.0);
+
+  vec3 disp = vec3(0.0);
+  vec3 T = vec3(1.0, 0.0, 0.0);
+  vec3 B = vec3(0.0, 0.0, 1.0);
+  for (int i = 0; i < N; i++) {
+    vec2 d = W[i].xy;
+    float k = W[i].z;
+    float a = W[i].w;
+    float q = WP[i].x;
+    float w = WP[i].y;
+    float lam = WP[i].z;
+    // 远处按网格间距淡出短波，避免欠采样闪烁
+    float fade = clamp(lam / (spacing * 3.0) - 0.2, 0.0, 1.0);
+    a *= fade;
+    float ph = k * dot(d, xz) - w * uTime + float(i) * 1.7;
+    float c = cos(ph), s = sin(ph);
+    float qa = q * a;
+    disp.x += qa * d.x * c;
+    disp.z += qa * d.y * c;
+    disp.y += a * s;
+    float wa = k * a;
+    T += vec3(-q * d.x * d.x * wa * s, d.x * wa * c, -q * d.x * d.y * wa * s);
+    B += vec3(-q * d.x * d.y * wa * s, d.y * wa * c, -q * d.y * d.y * wa * s);
+  }
+  vec3 P = vec3(xz.x, 0.0, xz.y) + disp;
+  vNormal = normalize(cross(B, T));
+  vJ = T.x * B.z - T.z * B.x;   // 水平位移雅可比：越小越接近尖峰 -> 泡沫
+  vH = disp.y;
+  vWorld = P;
+  gl_Position = uViewProj * vec4(P, 1.0);
+}`;
+
+const OCEAN_FS = `#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+in float vJ;
+in float vH;
+uniform vec3 uCam;
+out vec4 outColor;
+${COMMON}
+void dwave(vec2 p, vec2 d, float k, float a, float spd, inout vec2 slope){
+  slope += d * (k * a) * cos(k * dot(d, p) - spd * uTime);
+}
+void main(){
+  vec3 toCam = uCam - vWorld;
+  float dist = length(toCam);
+  vec3 V = toCam / dist;
+  vec3 n = normalize(vNormal);
+  float dfade = 1.0 / (1.0 + dist * 0.02);
+
+  // 像素级细节波（只贡献斜率，不改几何）
+  vec2 p = vWorld.xz;
+  vec2 slope = vec2(0.0);
+  dwave(p, vec2( 0.80,  0.60),  5.7, 0.0220, 5.2, slope);
+  dwave(p, vec2(-0.50,  0.866), 11.3, 0.0110, 6.4, slope);
+  dwave(p, vec2( 0.94,  0.34), 17.9, 0.0065, 7.9, slope);
+  dwave(p, vec2( 0.26, -0.966), 27.0, 0.0040, 9.1, slope);
+  n = normalize(n + vec3(-slope.x, 0.0, -slope.y) * (dfade * 0.75));
+
+  float nv = max(dot(n, V), 0.0);
+  float F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+  vec3 R = reflect(-V, n);
+  R.y = abs(R.y) + 0.02;
+  R = normalize(R);
+  vec3 refl = skyGradient(R);
+
+  // 水体 + 次表面散射：朝向太阳的浪尖被照透成翡翠色
+  float sunward = pow(max(dot(-V, SUN), 0.0), 2.0);
+  float crest = smoothstep(0.05, 1.10, vH);
+  float thin = clamp(1.25 - vJ, 0.0, 1.0);
+  vec3 body = vec3(0.010, 0.046, 0.082) + vec3(0.0, 0.030, 0.040) * (1.0 - nv);
+  vec3 sss = vec3(0.04, 0.86, 0.55) * (crest * (0.16 + 1.40 * sunward) * (0.35 + 0.65 * thin));
+  body += sss;
+
+  vec3 col = mix(body, refl, F);
+
+  // 落日碎金光路
+  vec3 H = normalize(V + SUN);
+  float nh = max(dot(n, H), 0.0);
+  float glit = pow(nh, 420.0) * 9.0 + pow(nh, 60.0) * 0.55;
+  float spark = vnoise(p * 5.0 + vec2(uTime * 0.6, -uTime * 0.35));
+  glit *= 0.50 + 1.0 * spark;
+  col += SUNCOL * glit;
+
+  // 浪尖泡沫（雅可比驱动）+ 远处浪线
+  float fn = fbm3(p * 0.55 + vec2(0.0, uTime * 0.05));
+  float thr = mix(0.62, 0.80, smoothstep(50.0, 500.0, dist));
+  float foam = smoothstep(thr, thr - 0.32, vJ + (fn - 0.5) * 0.45) * smoothstep(0.0, 0.5, vH);
+  float lines = smoothstep(0.55, 0.72, vnoise(vec2(p.x * 0.035, p.y * 0.11 - uTime * 0.02)))
+              * smoothstep(40.0, 260.0, dist) * smoothstep(0.1, 0.6, vH);
+  foam = clamp(foam + lines * 0.45, 0.0, 1.0);
+  vec3 foamCol = mix(vec3(0.72, 0.60, 0.66), vec3(1.05, 0.84, 0.66), sunward);
+  col = mix(col, foamCol, foam * 0.88);
+
+  vec3 hz = skyGradient(normalize(vec3(-V.x, 0.012, -V.z)));
+  col = mix(col, hz, smoothstep(300.0, 2200.0, dist));
+  outColor = vec4(tonemap(col), 1.0);
+}`;
+
+const BOAT_VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 aCol;
+layout(location=3) in float aType;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+out vec3 vW;
+out vec3 vN;
+out vec3 vCol;
+out float vType;
+void main(){
+  vec4 w = uModel * vec4(aPos, 1.0);
+  vW = w.xyz;
+  vN = mat3(uModel) * aNor;
+  vCol = aCol;
+  vType = aType;
+  gl_Position = uViewProj * w;
+}`;
+
+const BOAT_FS = `#version 300 es
+precision highp float;
+in vec3 vW;
+in vec3 vN;
+in vec3 vCol;
+in float vType;
+uniform vec3 uCam;
+out vec4 outColor;
+${COMMON}
+void main(){
+  vec3 V = normalize(uCam - vW);
+  vec3 N = normalize(vN);
+  if (dot(N, V) < 0.0) N = -N;
+  float ndl = dot(N, SUN);
+  float back = max(dot(-V, SUN), 0.0);
+  vec3 amb = vec3(0.30, 0.22, 0.30);
+  vec3 col;
+  if (vType > 0.5) {
+    // 帆：逆光透射
+    float trans = 0.35 + 0.85 * max(-ndl, 0.0);
+    col = vCol * (amb * 0.8 + SUNCOL * trans * 1.35);
+  } else {
+    col = vCol * (amb * 0.9 + SUNCOL * max(ndl, 0.0) * 0.9);
+  }
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+  col += SUNCOL * rim * back * 0.5;
+  vec3 hz = skyGradient(normalize(vec3(-V.x, 0.012, -V.z)));
+  col = mix(col, hz, smoothstep(250.0, 1800.0, length(uCam - vW)) * 0.85);
+  outColor = vec4(tonemap(col), 1.0);
+}`;
+
+/* ------------------------------------------------------------------ *
+ * 3. 编译
+ * ------------------------------------------------------------------ */
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(s) || 'compile failed';
+    hud.textContent = 'shader error: ' + log.slice(0, 160);
+    throw new Error(log);
+  }
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    u[info.name] = gl.getUniformLocation(p, info.name);
+  }
+  return { p, u };
+}
+const skyProg = program(SKY_VS, SKY_FS);
+const oceanProg = program(OCEAN_VS, OCEAN_FS);
+const boatProg = program(BOAT_VS, BOAT_FS);
+
+/* ------------------------------------------------------------------ *
+ * 4. 网格
+ * ------------------------------------------------------------------ */
+const COLS = 256, ROWS = 256;
+const oceanVAO = gl.createVertexArray();
+gl.bindVertexArray(oceanVAO);
+{
+  const verts = new Float32Array((COLS + 1) * (ROWS + 1) * 2);
+  let o = 0;
+  for (let j = 0; j <= ROWS; j++) for (let i = 0; i <= COLS; i++) { verts[o++] = i / COLS; verts[o++] = j / ROWS; }
+  const idx = new Uint32Array(COLS * ROWS * 6);
+  o = 0;
+  for (let j = 0; j < ROWS; j++) for (let i = 0; i < COLS; i++) {
+    const a = j * (COLS + 1) + i, b = a + 1, c = a + (COLS + 1), d = c + 1;
+    idx[o++] = a; idx[o++] = c; idx[o++] = b;
+    idx[o++] = b; idx[o++] = c; idx[o++] = d;
+  }
+  const vb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+}
+const oceanIndexCount = COLS * ROWS * 6;
+
+// 帆船网格：船体 + 甲板 + 桅杆 + 主帆 + 前帆（逐顶点色 + 类型）
+const boatData = [];
+function tri(a, b, c, col, type) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const l = Math.hypot(nx, ny, nz) || 1;
+  nx /= l; ny /= l; nz /= l;
+  for (const p of [a, b, c]) boatData.push(p[0], p[1], p[2], nx, ny, nz, col[0], col[1], col[2], type);
+}
+function box(mn, mx, col, type) {
+  const [x0, y0, z0] = mn, [x1, y1, z1] = mx;
+  const v = [
+    [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+    [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+  ];
+  const q = [[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7], [1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0]];
+  for (const f of q) { tri(v[f[0]], v[f[1]], v[f[2]], col, type); tri(v[f[0]], v[f[2]], v[f[3]], col, type); }
+}
+{
+  const hull = [0.10, 0.09, 0.12], deck = [0.30, 0.22, 0.20], sail = [0.96, 0.90, 0.82], mast = [0.08, 0.07, 0.09];
+  const bow = [0, 0.62, 4.4], stL = [-1.15, 0.52, -3.6], stR = [1.15, 0.52, -3.6];
+  const mL = [-1.30, 0.55, 0.4], mR = [1.30, 0.55, 0.4];
+  const kB = [0, -0.75, 3.4], kM = [0, -0.85, 0.0], kS = [0, -0.55, -3.3];
+  tri(bow, mR, kM, hull, 0); tri(bow, kM, kB, hull, 0);
+  tri(mR, stR, kM, hull, 0); tri(stR, kS, kM, hull, 0);
+  tri(bow, kM, mL, hull, 0); tri(bow, kB, kM, hull, 0);
+  tri(mL, kM, stL, hull, 0); tri(stL, kM, kS, hull, 0);
+  tri(stL, stR, kS, hull, 0);
+  tri(bow, mR, mL, deck, 0); tri(mR, stR, stL, deck, 0); tri(mR, stL, mL, deck, 0);
+  box([-0.55, 0.55, -1.9], [0.55, 1.05, 0.9], deck, 0);              // 舱室
+  box([-0.07, 0.5, 0.43], [0.07, 10.5, 0.57], mast, 0);              // 桅杆
+  box([-0.06, 1.44, -3.4], [0.06, 1.56, 0.5], mast, 0);              // 帆桁
+  // 主帆（带一点弧度）
+  const A = [0, 1.6, 0.4], B = [0, 10.2, 0.4], C = [0, 1.6, -3.3], M = [0.55, 4.2, -0.6];
+  tri(A, M, B, sail, 1); tri(A, C, M, sail, 1); tri(M, C, B, sail, 1);
+  // 前帆
+  const A2 = [0, 1.1, 4.1], B2 = [0, 9.0, 0.6], C2 = [0.35, 1.2, 1.0], M2 = [0.45, 4.0, 2.0];
+  tri(A2, M2, B2, sail, 1); tri(A2, C2, M2, sail, 1); tri(M2, C2, B2, sail, 1);
+}
+const boatVAO = gl.createVertexArray();
+gl.bindVertexArray(boatVAO);
+{
+  const arr = new Float32Array(boatData);
+  const vb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+  const ST = 40;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, ST, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, ST, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, ST, 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, ST, 36);
+}
+const boatVertCount = boatData.length / 10;
+const emptyVAO = gl.createVertexArray();
+gl.bindVertexArray(null);
+
+/* ------------------------------------------------------------------ *
+ * 5. CPU 端同一组波的求值（帆船浮力耦合用）
+ * ------------------------------------------------------------------ */
+function dispXZ(x, z, t, out) {
+  let ox = 0, oz = 0;
+  for (let i = 0; i < NW; i++) {
+    const w = waves[i];
+    const c = Math.cos(w.k * (w.dx * x + w.dz * z) - w.w * t + w.ph0);
+    ox += w.q * w.a * w.dx * c;
+    oz += w.q * w.a * w.dz * c;
+  }
+  out[0] = ox; out[1] = oz;
+}
+const _o = [0, 0];
+function heightAt(X, Z, t) {
+  // Gerstner 有水平位移：不动点迭代求"世界坐标 (X,Z) 处的波面高度"
+  let x = X, z = Z;
+  for (let it = 0; it < 3; it++) { dispXZ(x, z, t, _o); x = X - _o[0]; z = Z - _o[1]; }
+  let h = 0;
+  for (let i = 0; i < NW; i++) {
+    const w = waves[i];
+    h += w.a * Math.sin(w.k * (w.dx * x + w.dz * z) - w.w * t + w.ph0);
+  }
+  return h;
+}
+
+const boats = [
+  { x: -36, z: -78,  yaw: 78,   scale: 1.5, speed: 0.8, heel: 0.10 },
+  { x:  55, z: -128, yaw: -104, scale: 1.6, speed: 0.7, heel: -0.08 },
+  { x: -92, z: -205, yaw: 112,  scale: 1.7, speed: 0.6, heel: 0.12 },
+  { x: 118, z: -285, yaw: -82,  scale: 1.8, speed: 0.6, heel: -0.10 },
+  { x: -18, z: -395, yaw: 95,   scale: 2.0, speed: 0.5, heel: 0.09 },
+];
+for (const b of boats) b.m = new Float32Array(16);
+
+function updateBoat(b, t, dt) {
+  const yaw = b.yaw * Math.PI / 180;
+  const fx = Math.sin(yaw), fz = Math.cos(yaw);
+  const rx = fz, rz = -fx;                       // right = up × forward
+  b.x += fx * b.speed * dt;
+  b.z += fz * b.speed * dt;
+  const L = 3.4 * b.scale, B = 1.2 * b.scale;
+  const hc = heightAt(b.x, b.z, t);
+  const hb = heightAt(b.x + fx * L, b.z + fz * L, t);
+  const hs = heightAt(b.x - fx * L, b.z - fz * L, t);
+  const hp = heightAt(b.x + rx * B, b.z + rz * B, t);
+  const hq = heightAt(b.x - rx * B, b.z - rz * B, t);
+  const y = (hc * 2 + hb + hs + hp + hq) / 6 + 0.05;      // 吃水：五点平均波高
+  const sf = ((hb - hs) / (2 * L)) * 1.5;                  // 纵倾（沿船长）
+  const sr = ((hp - hq) / (2 * B)) * 1.5;                  // 横摇（沿船宽）
+  // 波面法线（由波高梯度导出）+ 固定倾侧
+  let nx = -sr * rx - sf * fx + rx * b.heel;
+  let ny = 1;
+  let nz = -sr * rz - sf * fz + rz * b.heel;
+  const nl = Math.hypot(nx, ny, nz); nx /= nl; ny /= nl; nz /= nl;
+  // 船首方向投影到波面切平面
+  let gx = fx, gy = 0, gz = fz;
+  const d = gx * nx + gz * nz;
+  gx -= nx * d; gy -= ny * d; gz -= nz * d;
+  const gl2 = Math.hypot(gx, gy, gz); gx /= gl2; gy /= gl2; gz /= gl2;
+  // right = up × forward
+  const qx = ny * gz - nz * gy, qy = nz * gx - nx * gz, qz = nx * gy - ny * gx;
+  const s = b.scale, m = b.m;
+  m[0] = qx * s; m[1] = qy * s; m[2] = qz * s; m[3] = 0;
+  m[4] = nx * s; m[5] = ny * s; m[6] = nz * s; m[7] = 0;
+  m[8] = gx * s; m[9] = gy * s; m[10] = gz * s; m[11] = 0;
+  m[12] = b.x; m[13] = y; m[14] = b.z; m[15] = 1;
+}
+
+/* ------------------------------------------------------------------ *
+ * 6. 相机与渲染循环
+ * ------------------------------------------------------------------ */
+const CAM_H = 3.2;
+const PITCH = 3.5 * Math.PI / 180;
+const FOVY = 50 * Math.PI / 180;
+const camF = [0, -Math.sin(PITCH), -Math.cos(PITCH)];
+const camU = [0, Math.cos(PITCH), -Math.sin(PITCH)];
+const camR = [1, 0, 0];
+const camEye = [0, CAM_H, 0];
+const view = [
+  camR[0], camU[0], -camF[0], 0,
+  camR[1], camU[1], -camF[1], 0,
+  camR[2], camU[2], -camF[2], 0,
+  -(camR[0] * camEye[0] + camR[1] * camEye[1] + camR[2] * camEye[2]),
+  -(camU[0] * camEye[0] + camU[1] * camEye[1] + camU[2] * camEye[2]),
+  (camF[0] * camEye[0] + camF[1] * camEye[1] + camF[2] * camEye[2]),
+  1,
+];
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+}
+function mul(a, b) {
+  const r = new Array(16);
+  for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) {
+    r[c * 4 + rr] = a[rr] * b[c * 4] + a[4 + rr] * b[c * 4 + 1] + a[8 + rr] * b[c * 4 + 2] + a[12 + rr] * b[c * 4 + 3];
+  }
+  return r;
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  let w = Math.max(2, Math.floor(canvas.clientWidth * dpr));
+  let h = Math.max(2, Math.floor(canvas.clientHeight * dpr));
+  const maxPix = 2.2e6;
+  if (w * h > maxPix) { const s = Math.sqrt(maxPix / (w * h)); w = Math.floor(w * s); h = Math.floor(h * s); }
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+let time = 12.0, last = performance.now(), frames = 0;
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+  time += dt;
+  frames++;
+  resize();
+  const W = canvas.width, H = canvas.height;
+  const aspect = W / H;
+  const ty = Math.tan(FOVY / 2), tx = ty * aspect;
+  const proj = perspective(FOVY, aspect, 0.5, 8000);
+  const vp = mul(proj, view);
+  const wedge = 2 * Math.atan(tx) * 1.35;
+  const rowScale = Math.pow(2600 / 3, 1 / ROWS);
+
+  gl.viewport(0, 0, W, H);
+  gl.disable(gl.CULL_FACE);
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.clearColor(0.04, 0.05, 0.11, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // pass 1: 天空
+  gl.useProgram(skyProg.p);
+  gl.uniform3fv(skyProg.u.uCamF, camF);
+  gl.uniform3fv(skyProg.u.uCamR, camR);
+  gl.uniform3fv(skyProg.u.uCamU, camU);
+  gl.uniform2f(skyProg.u.uTan, tx, ty);
+  gl.uniform1f(skyProg.u.uTime, time);
+  gl.bindVertexArray(emptyVAO);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  // pass 2: 海面
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(true);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(oceanProg.p);
+  gl.uniformMatrix4fv(oceanProg.u.uViewProj, false, vp);
+  gl.uniform3fv(oceanProg.u.uCam, camEye);
+  gl.uniform1f(oceanProg.u.uTime, time);
+  gl.uniform1f(oceanProg.u.uWedge, wedge);
+  gl.uniform1f(oceanProg.u.uRowScale, rowScale);
+  gl.bindVertexArray(oceanVAO);
+  gl.drawElements(gl.TRIANGLES, oceanIndexCount, gl.UNSIGNED_INT, 0);
+
+  // pass 3: 帆船（位置/姿态来自 CPU 端同一组波）
+  gl.useProgram(boatProg.p);
+  gl.uniformMatrix4fv(boatProg.u.uViewProj, false, vp);
+  gl.uniform3fv(boatProg.u.uCam, camEye);
+  gl.uniform1f(boatProg.u.uTime, time);
+  gl.bindVertexArray(boatVAO);
+  for (const b of boats) {
+    updateBoat(b, time, dt);
+    gl.uniformMatrix4fv(boatProg.u.uModel, false, b.m);
+    gl.drawArrays(gl.TRIANGLES, 0, boatVertCount);
+  }
+  gl.bindVertexArray(null);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
