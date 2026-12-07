@@ -103,6 +103,14 @@ vec3 skyGradient(vec3 rd){
   return col;
 }
 
+// 饱和度上限：把色度压到 s * 亮度以内，杜绝荧光感
+vec3 capSat(vec3 c, float s){
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  vec3 d = c - vec3(l);
+  float m = max(max(abs(d.r), abs(d.g)), abs(d.b));
+  if (m < 1e-5) return c;
+  return max(vec3(l) + d * min(1.0, s * max(l, 0.02) / m), 0.0);
+}
 vec3 tonemap(vec3 c){
   c = 1.0 - exp(-c * 1.25);
   return pow(c, vec3(0.4545));
@@ -137,14 +145,20 @@ vec3 applyClouds(vec3 col, vec3 rd, out float cov){
   float d2 = fbm4(p2);
   float dens = d1 * 0.66 + d2 * 0.34;
   vec2 sd = normalize(SUN.xz);
-  float d1s = fbm4(p1 + sd * vec2(0.35));
-  float rim = smoothstep(0.0, 0.14, d1 - d1s);
-  cov = smoothstep(0.50, 0.70, dens) * smoothstep(0.003, 0.06, rd.y);
+  float d1s = fbm4(p1 + sd * vec2(0.20, 0.40) * 1.1);
+  float sunFace = smoothstep(-0.015, 0.075, d1 - d1s);       // 云团朝太阳一侧
+  float fy = smoothstep(0.003, 0.06, rd.y);
+  float covRaw = smoothstep(0.50, 0.64, dens);
+  cov = covRaw * fy;
+  float band = covRaw * (1.0 - covRaw) * 4.0;                // 轮廓薄边
+  float edge = smoothstep(0.30, 0.95, band) * (0.28 + 0.72 * sunFace);
   float under = pow(mu, 2.5);
-  vec3 body = mix(vec3(0.17, 0.12, 0.24), vec3(0.50, 0.20, 0.26), under * 0.7);
-  vec3 c = body + vec3(1.55, 0.70, 0.20) * rim * (0.30 + 1.25 * pow(mu, 3.0));
-  c += vec3(1.0, 0.40, 0.26) * (1.0 - smoothstep(0.50, 0.60, dens)) * pow(mu, 4.0) * 0.9;
-  return mix(col, c, cov * 0.92);
+  vec3 body = mix(vec3(0.15, 0.11, 0.22), vec3(0.44, 0.19, 0.25), under * 0.7);
+  body *= mix(1.0, 0.60, smoothstep(0.60, 0.86, dens));      // 逆光：云体核心更暗更柔
+  body += vec3(1.0, 0.40, 0.26) * (1.0 - covRaw) * pow(mu, 4.0) * 0.9;
+  vec3 c = mix(col, body, cov * 0.92);
+  c += vec3(1.95, 0.94, 0.27) * edge * (0.40 + 1.35 * pow(mu, 3.0)) * fy;   // 逆光镶金边
+  return c;
 }
 void main(){
   vec3 rd = normalize(uCamF + vNdc.x * uTan.x * uCamR + vNdc.y * uTan.y * uCamU);
@@ -230,6 +244,9 @@ void main(){
   vec3 V = toCam / dist;
   vec3 n = normalize(vNormal);
   float dfade = 1.0 / (1.0 + dist * 0.02);
+  // 沿视线方向的连续过渡：近景(1) -> 远景(0)
+  float dT = smoothstep(5.0, 420.0, dist);
+  float nearK = 1.0 - dT;
 
   // 像素级细节波（只贡献斜率，不改几何）
   vec2 p = vWorld.xz;
@@ -238,7 +255,7 @@ void main(){
   dwave(p, vec2(-0.50,  0.866), 11.3, 0.0110, 6.4, slope);
   dwave(p, vec2( 0.94,  0.34), 17.9, 0.0065, 7.9, slope);
   dwave(p, vec2( 0.26, -0.966), 27.0, 0.0040, 9.1, slope);
-  n = normalize(n + vec3(-slope.x, 0.0, -slope.y) * (dfade * 0.75));
+  n = normalize(n + vec3(-slope.x, 0.0, -slope.y) * (dfade * (0.75 + 0.45 * nearK)));
 
   float nv = max(dot(n, V), 0.0);
   float F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
@@ -247,20 +264,30 @@ void main(){
   R = normalize(R);
   vec3 refl = skyGradient(R);
 
-  // 水体 + 次表面散射：朝向太阳的浪尖被照透成翡翠色
-  float sunward = pow(max(dot(-V, SUN), 0.0), 2.0);
-  float crest = smoothstep(0.05, 1.10, vH);
-  float thin = clamp(1.25 - vJ, 0.0, 1.0);
-  vec3 body = vec3(0.010, 0.046, 0.082) + vec3(0.0, 0.030, 0.040) * (1.0 - nv);
-  vec3 sss = vec3(0.04, 0.86, 0.55) * (crest * (0.16 + 1.40 * sunward) * (0.35 + 0.65 * thin));
-  body += sss;
+  // 浪的体积感：浪谷压暗、浪峰提亮；远处淡出，保持平滑
+  float lift = smoothstep(-0.60, 0.55, vH);
+  float vol = mix(lift, 1.0, dT);
+  float occ = mix(0.40, 1.0, vol);
 
-  vec3 col = mix(body, refl, F);
+  // 水体 + 次表面散射：只有浪尖的薄水层透出温润松石色，越厚的水越深蓝
+  float sunward = pow(max(dot(-V, SUN), 0.0), 2.0);
+  float crest = smoothstep(0.22, 1.05, vH);
+  float thin = clamp((1.12 - vJ) * 1.55, 0.0, 1.0);
+  vec3 body = mix(vec3(0.006, 0.032, 0.078), vec3(0.016, 0.062, 0.120), 1.0 - nv);
+  body = mix(body, vec3(0.046, 0.050, 0.132), dT);            // 远处转靛紫，色相连续
+  float sssAmt = crest * thin * (0.14 + 1.25 * sunward) * (0.22 + 0.78 * nearK);
+  body += capSat(vec3(0.085, 0.470, 0.395) * sssAmt, 0.58);  // 松石透光色，带饱和度上限
+
+  vec3 col = mix(body * occ, refl * mix(0.58, 1.0, vol), F);
+  // 迎光坡面：浪峰朝太阳一侧带暖色边光
+  float facing = clamp(dot(n, SUN) * 2.4 + 0.10, 0.0, 1.0);
+  col += SUNCOL * facing * facing * 0.26 * (0.30 + 0.70 * vol) * (0.35 + 0.65 * nearK);
 
   // 落日碎金光路
   vec3 H = normalize(V + SUN);
   float nh = max(dot(n, H), 0.0);
   float glit = pow(nh, 420.0) * 9.0 + pow(nh, 60.0) * 0.55;
+  glit += pow(nh, 16.0) * 0.20 * nearK * vol;                // 近景浪峰迎光面的宽高光
   float spark = vnoise(p * 5.0 + vec2(uTime * 0.6, -uTime * 0.35));
   glit *= 0.50 + 1.0 * spark;
   col += SUNCOL * glit;
