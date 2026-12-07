@@ -1,0 +1,1082 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>江南雨夜 · Jiangnan Rainy Night</title>
+<style>
+  html,body{margin:0;height:100%;background:#05080d;overflow:hidden}
+  canvas#gl{display:block;position:fixed;inset:0;width:100vw;height:100vh}
+  #hud{position:fixed;left:10px;bottom:8px;font:11px/1.4 ui-monospace,Menlo,monospace;color:#7d8ea3;opacity:.75;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hud">江南雨夜 · WebGL2 · 42,000 rain streaks · <span id="fps">--</span> fps</div>
+<script>
+"use strict";
+// ============================================================================
+// 江南雨夜 — fully procedural, zero external deps, raw WebGL2 (+ tiny Canvas2D overlay)
+// ============================================================================
+const SEED = 20261207;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const rnd = mulberry32(SEED);
+const R = (a,b)=>a+(b-a)*rnd();
+const clamp=(x,a,b)=>x<a?a:(x>b?b:x);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t);};
+
+// ----------------------------- scene constants -------------------------------
+const CAM_POS = [0.0, 2.15, 16.0];
+const CAM_TGT = [0.0, 3.4, -40.0];
+const RIVER_HALF = 5.2;           // river half width at z=0 (river is straight along -z)
+const BANK_Y = 0.55;              // stone quay height above water
+const STREET_W = 4.6;             // street width behind quay edge
+const N_BUILD = 38;
+const N_LANTERN = 34;
+
+// ------------------------------- math ----------------------------------------
+function m4perspective(fovy,asp,n,f){const t=1/Math.tan(fovy/2),o=new Float32Array(16);o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o;}
+function m4lookAt(e,c,u){const f=[c[0]-e[0],c[1]-e[1],c[2]-e[2]];let l=Math.hypot(f[0],f[1],f[2]);f[0]/=l;f[1]/=l;f[2]/=l;
+  const s=[f[1]*u[2]-f[2]*u[1],f[2]*u[0]-f[0]*u[2],f[0]*u[1]-f[1]*u[0]];l=Math.hypot(s[0],s[1],s[2]);s[0]/=l;s[1]/=l;s[2]/=l;
+  const uu=[s[1]*f[2]-s[2]*f[1],s[2]*f[0]-s[0]*f[2],s[0]*f[1]-s[1]*f[0]];
+  const o=new Float32Array(16);o[0]=s[0];o[1]=uu[0];o[2]=-f[0];o[4]=s[1];o[5]=uu[1];o[6]=-f[1];o[8]=s[2];o[9]=uu[2];o[10]=-f[2];
+  o[12]=-(s[0]*e[0]+s[1]*e[1]+s[2]*e[2]);o[13]=-(uu[0]*e[0]+uu[1]*e[1]+uu[2]*e[2]);o[14]=(f[0]*e[0]+f[1]*e[1]+f[2]*e[2]);o[15]=1;return o;}
+function m4mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+
+// --------------------------- geometry builder --------------------------------
+// interleaved: pos(3) nrm(3) col(3) mat(1)  -> 10 floats
+class Mesh{
+  constructor(){this.d=[];this.n=0;}
+  v(p,n,c,m){this.d.push(p[0],p[1],p[2],n[0],n[1],n[2],c[0],c[1],c[2],m);this.n++;}
+  quad(a,b,c,d,n,col,m){ // a,b,c,d ccw
+    this.v(a,n,col,m);this.v(b,n,col,m);this.v(c,n,col,m);
+    this.v(a,n,col,m);this.v(c,n,col,m);this.v(d,n,col,m);
+  }
+  tri(a,b,c,n,col,m){this.v(a,n,col,m);this.v(b,n,col,m);this.v(c,n,col,m);}
+  box(cx,cy,cz,sx,sy,sz,col,m,shade){
+    const x0=cx-sx/2,x1=cx+sx/2,y0=cy-sy/2,y1=cy+sy/2,z0=cz-sz/2,z1=cz+sz/2;
+    const s=shade===undefined?1:shade;
+    this.quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],[0,0,1],col,m);
+    this.quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0],[0,0,-1],col,m);
+    this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1],[1,0,0],col,m);
+    this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0],[-1,0,0],col,m);
+    this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0],[0,1,0],[col[0]*s,col[1]*s,col[2]*s],m);
+    this.quad([x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],[0,-1,0],[col[0]*0.5,col[1]*0.5,col[2]*0.5],m);
+  }
+  // cylinder-ish prism along arbitrary axis
+  cyl(p0,p1,r,seg,col,m,cap){
+    const ax=[p1[0]-p0[0],p1[1]-p0[1],p1[2]-p0[2]];const L=Math.hypot(ax[0],ax[1],ax[2]);ax[0]/=L;ax[1]/=L;ax[2]/=L;
+    let u=[0,1,0];if(Math.abs(ax[1])>0.9)u=[1,0,0];
+    let s=[ax[1]*u[2]-ax[2]*u[1],ax[2]*u[0]-ax[0]*u[2],ax[0]*u[1]-ax[1]*u[0]];let sl=Math.hypot(s[0],s[1],s[2]);s=[s[0]/sl,s[1]/sl,s[2]/sl];
+    const t=[ax[1]*s[2]-ax[2]*s[1],ax[2]*s[0]-ax[0]*s[2],ax[0]*s[1]-ax[1]*s[0]];
+    const ring=(p,i)=>{const a=i/seg*Math.PI*2,c=Math.cos(a),si=Math.sin(a);const n=[s[0]*c+t[0]*si,s[1]*c+t[1]*si,s[2]*c+t[2]*si];return [p[0]+n[0]*r,p[1]+n[1]*r,p[2]+n[2]*r];};
+    for(let i=0;i<seg;i++){
+      const a=ring(p0,i),b=ring(p0,i+1),c=ring(p1,i+1),d=ring(p1,i);
+      const am=(i+0.5)/seg*Math.PI*2,n=[s[0]*Math.cos(am)+t[0]*Math.sin(am),s[1]*Math.cos(am)+t[1]*Math.sin(am),s[2]*Math.cos(am)+t[2]*Math.sin(am)];
+      this.quad(a,b,c,d,n,col,m);
+      if(cap){this.tri(p0,b,a,[ax[0]*-1,ax[1]*-1,ax[2]*-1],col,m);this.tri(p1,c,d,ax,col,m);}
+    }
+  }
+  build(gl){
+    const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+    const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(this.d),gl.STATIC_DRAW);
+    const S=40;
+    gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,S,0);
+    gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,S,12);
+    gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,3,gl.FLOAT,false,S,24);
+    gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,1,gl.FLOAT,false,S,36);
+    gl.bindVertexArray(null);
+    return {vao,count:this.n};
+  }
+}
+
+// ------------------------------ generators -----------------------------------
+// material ids: 0 stone/plaster wall, 1 roof tile, 2 wood, 3 lantern red, 4 emissive window,
+//               5 cobble ground, 6 boat hull, 7 water-plane (unused), 8 boat lantern
+const WHITE=[0.80,0.79,0.74], WHITE2=[0.70,0.69,0.65], TILE=[0.085,0.095,0.115], WOOD=[0.20,0.115,0.065],
+      WOODD=[0.11,0.065,0.04], RED=[0.85,0.10,0.05], WIN=[1.0,0.72,0.36], STONE=[0.30,0.31,0.33];
+
+function roofProfile(x,halfW,baseY,ridgeH,kind){
+  // returns height above baseY for a roof across the building's local x in [-halfW,halfW]
+  // kind 0: hard-hill (硬山) simple two slope; 1: hip-and-gable feel w/ slight curve (歇山近似)
+  const u=Math.abs(x)/halfW;
+  let h;
+  if(kind===0){ h=ridgeH*(1-Math.pow(u,1.25)); }
+  else { // concave curve: steeper near ridge, flatter at eaves (typical 举折)
+    const k=1-u; h=ridgeH*(0.62*k+0.38*k*k);
+  }
+  return h;
+}
+
+function buildHouse(M,L){
+  // L: {x,z,side,w,d,h,ridgeH,kind,floors,seed}
+  const {x,z,side,w,d,h,ridgeH,kind}=L;
+  const s=side; // +1 right bank (faces -x), -1 left bank (faces +x)
+  const fx=x; // front face plane x
+  const bx=x+s*d; // back plane
+  const x0=Math.min(fx,bx), x1=Math.max(fx,bx);
+  const z0=z-w/2, z1=z+w/2;
+  const baseY=BANK_Y;
+  const wallC = rnd()<0.5?WHITE:WHITE2;
+  const dirty = 0.82+0.18*rnd();
+  const wc=[wallC[0]*dirty,wallC[1]*dirty,wallC[2]*dirty];
+
+  // --- walls (front + two sides; back skipped)
+  M.quad([fx,baseY,z1],[fx,baseY,z0],[fx,baseY+h,z0],[fx,baseY+h,z1],[-s,0,0],wc,0);
+  M.quad([fx,baseY,z0],[x0,baseY,z0],[x0,baseY+h,z0],[fx,baseY+h,z0],[0,0,-1],wc,0);
+  M.quad([x1,baseY,z1],[fx,baseY,z1],[fx,baseY+h,z1],[x1,baseY+h,z1],[0,0,1],wc,0);
+  // --- roof: two slopes (ridge parallel to the river), 瓦垄 rows computed procedurally
+  const eaveOver = 0.42+0.2*rnd();
+  const over = 0.35;                      // overhang beyond the gable walls
+  const ex0=x0-eaveOver, ex1=x1+eaveOver;
+  const rz0=z0-over, rz1=z1+over;
+  const xm=(x0+x1)/2;
+  const eaveY=baseY+h-0.02;
+  const curve=(t)=> kind===0 ? (0.78*t+0.22*t*t) : (0.50*t+0.50*t*t); // 举折: concave slope
+  const RID=Math.max(8,Math.round((rz1-rz0)/0.42));
+  const NX=6;
+  for(let i=0;i<RID;i++){
+    const za=lerp(rz0,rz1,i/RID), zb=lerp(rz0,rz1,(i+1)/RID);
+    const bump=((i%2)?0.05:0.0);          // raised tile-ridge rows
+    const sh=0.78+0.42*((i%2)?1:0)+0.08*rnd();
+    const tc=[TILE[0]*sh,TILE[1]*sh,TILE[2]*sh];
+    for(let j=0;j<NX;j++){
+      const ta=j/NX, tb=(j+1)/NX;
+      const step=(j%2)?0.03:0.0;           // tile courses stepping down the slope
+      const yA=eaveY+ridgeH*curve(ta)+bump-step, yB=eaveY+ridgeH*curve(tb)+bump-step;
+      const xaF=s>0?lerp(ex0,xm,ta):lerp(ex1,xm,ta), xbF=s>0?lerp(ex0,xm,tb):lerp(ex1,xm,tb);
+      const xaB=s>0?lerp(ex1,xm,ta):lerp(ex0,xm,ta), xbB=s>0?lerp(ex1,xm,tb):lerp(ex0,xm,tb);
+      M.quad([xaF,yA,zb],[xaF,yA,za],[xbF,yB,za],[xbF,yB,zb],[s*-0.55,0.83,0],tc,1);
+      M.quad([xaB,yA,za],[xaB,yA,zb],[xbB,yB,zb],[xbB,yB,za],[s*0.55,0.83,0],tc,1);
+    }
+  }
+  // gable walls (山墙) closed up to the roof line
+  for(let j=0;j<NX;j++){
+    const ta=j/NX, tb=(j+1)/NX;
+    const ya=eaveY+ridgeH*curve(ta), yb=eaveY+ridgeH*curve(tb);
+    const xa=lerp(x0,x1,ta), xb=lerp(x0,x1,tb);
+    if(ya>baseY+h+0.01) M.quad([xa,baseY+h,z0],[xb,baseY+h,z0],[xb,yb,z0],[xa,ya,z0],[0,0,-1],wc,0);
+    if(ya>baseY+h+0.01) M.quad([xb,baseY+h,z1],[xa,baseY+h,z1],[xa,ya,z1],[xb,yb,z1],[0,0,1],wc,0);
+  }
+  // 马头墙 — stepped gable parapets on some houses
+  if(rnd()<0.40){
+    const steps=3;
+    for(const zz of [z0,z1]){
+      for(let k=0;k<steps;k++){
+        const xa=lerp(x0,x1,k/steps), xb=lerp(x0,x1,(k+1)/steps);
+        const t=clamp(Math.abs((xa+xb)/2-xm)/((x1-x0)/2),0,1);
+        const hh=eaveY+ridgeH*curve(1-t)+0.45;
+        M.box((xa+xb)/2,(baseY+hh)/2,zz,(xb-xa)+0.02,hh-baseY,0.24,wc,0);
+        M.box((xa+xb)/2,hh+0.05,zz,(xb-xa)+0.18,0.10,0.36,TILE,1,1.5);
+      }
+    }
+  }
+  // roof underside / eave soffit (dark)
+  const ey=eaveY-0.02;
+  M.quad([s>0?ex0:ex1,ey,rz0],[s>0?ex0:ex1,ey,rz1],[fx,ey,rz1],[fx,ey,rz0],[0,-1,0],[0.03,0.03,0.04],2);
+
+  // ridge beam (正脊) with upturned ends (翘角)
+  const ry=eaveY+ridgeH;
+  M.box(xm,ry+0.05,(z0+z1)/2,0.20,0.16,(rz1-rz0),TILE,1,1.5);
+  M.cyl([xm,ry+0.08,rz0],[xm,ry+0.32,rz0-0.30],0.07,6,TILE,1,false);
+  M.cyl([xm,ry+0.08,rz1],[xm,ry+0.32,rz1+0.30],0.07,6,TILE,1,false);
+
+  // --- facade details on river-facing side
+  const fxs = fx + (-s)*0.03; // slightly proud of wall
+  // ground floor: wooden shopfront panels + door
+  const gfH = Math.min(h*0.52, 2.9);
+  const bays = Math.max(2,Math.round(w/1.9));
+  for(let b=0;b<bays;b++){
+    const bz0=lerp(z0+0.25,z1-0.25,b/bays), bz1=lerp(z0+0.25,z1-0.25,(b+1)/bays);
+    const bzc=(bz0+bz1)/2, bw=bz1-bz0;
+    const isDoor = (b===Math.floor(bays/2));
+    // wooden frame
+    M.box(fxs+(-s)*0.02, baseY+gfH/2, bzc, 0.07, gfH, bw-0.12, WOOD, 2);
+    if(isDoor){
+      M.box(fxs+(-s)*0.045, baseY+gfH*0.42, bzc, 0.05, gfH*0.84, bw*0.62, WOODD, 2);
+    } else {
+      // lattice window glowing warm
+      const lit = rnd()<0.62;
+      if(lit){
+        M.box(fxs+(-s)*0.05, baseY+gfH*0.58, bzc, 0.04, gfH*0.42, bw*0.72, WIN, 4);
+      } else {
+        M.box(fxs+(-s)*0.05, baseY+gfH*0.58, bzc, 0.04, gfH*0.42, bw*0.72, [0.05,0.06,0.08], 2);
+      }
+      // lattice bars
+      for(let k=0;k<4;k++){
+        const lz=lerp(bzc-bw*0.36,bzc+bw*0.36,k/3);
+        M.box(fxs+(-s)*0.075, baseY+gfH*0.58, lz, 0.03, gfH*0.44, 0.035, WOODD, 2);
+      }
+      // lower wood panel
+      M.box(fxs+(-s)*0.05, baseY+gfH*0.14, bzc, 0.04, gfH*0.24, bw*0.72, WOODD, 2);
+    }
+    // column
+    M.box(fxs, baseY+gfH/2, bz0-0.06, 0.10, gfH, 0.10, WOOD, 2);
+  }
+  M.box(fxs, baseY+gfH/2, z1-0.19, 0.10, gfH, 0.10, WOOD, 2);
+
+  // eave beam (挑檐枋)
+  M.box(fx+(-s)*0.28, baseY+gfH+0.06, (z0+z1)/2, 0.14, 0.12, w, WOODD, 2);
+
+  // second floor (if tall enough): balcony with railing (二层栏杆)
+  if(h>gfH+1.5){
+    const y2=baseY+gfH+0.22;
+    const balc=0.55+0.25*rnd();
+    // balcony floor
+    M.box(fx+(-s)*balc/2, y2, (z0+z1)/2, balc, 0.09, w-0.1, WOOD, 2);
+    // railing top + bottom rails
+    const rx=fx+(-s)*(balc-0.04);
+    M.box(rx, y2+0.92, (z0+z1)/2, 0.06, 0.07, w-0.1, WOOD, 2);
+    M.box(rx, y2+0.14, (z0+z1)/2, 0.05, 0.05, w-0.1, WOODD, 2);
+    // balusters
+    const nb=Math.max(6,Math.round(w/0.34));
+    for(let k=0;k<=nb;k++){
+      const lz=lerp(z0+0.1,z1-0.1,k/nb);
+      M.box(rx, y2+0.52, lz, 0.035, 0.78, 0.035, WOODD, 2);
+    }
+    // side railings
+    for(const zz of [z0+0.06,z1-0.06]){
+      M.box(fx+(-s)*balc/2, y2+0.92, zz, balc, 0.07, 0.06, WOOD, 2);
+      M.box(fx+(-s)*balc/2, y2+0.52, zz, balc*0.8, 0.05, 0.04, WOODD, 2);
+    }
+    // 2F windows
+    const wy=y2+1.25;
+    const nw=Math.max(2,Math.round(w/2.3));
+    for(let k=0;k<nw;k++){
+      const lz=lerp(z0+0.55,z1-0.55,(k+0.5)/nw);
+      const lit=rnd()<0.55;
+      M.box(fxs+(-s)*0.04, wy, lz, 0.05, 1.15, 1.05, lit?WIN:[0.045,0.055,0.075], lit?4:2);
+      for(let q=0;q<3;q++) M.box(fxs+(-s)*0.07, wy, lz-0.3+q*0.3, 0.03, 1.18, 0.04, WOODD, 2);
+      M.box(fxs+(-s)*0.07, wy, lz, 0.03, 0.04, 1.08, WOODD, 2);
+    }
+    // 2F eave
+    M.box(fx+(-s)*0.30, baseY+h-0.30, (z0+z1)/2, 0.16, 0.10, w, WOODD, 2);
+  }
+}
+
+// layout generator: places N_BUILD houses along both banks with density variation
+const houses=[];
+function layoutHouses(){
+  const perSide=N_BUILD/2;
+  for(let s=0;s<2;s++){
+    const side = s===0?-1:1;
+    let z = 6.0; // start near camera
+    let i=0;
+    while(i<perSide){
+      // density variation: gaps, clusters
+      const gap = (rnd()<0.22) ? R(0.5,1.5) : R(0.02,0.12);
+      const w = R(3.4,6.4);
+      const d = R(4.2,7.5);
+      const two = rnd()<0.72;
+      const h = two ? R(5.6,7.0) : R(3.6,4.4);
+      const ridgeH = R(1.25,1.9);
+      const setback = (rnd()<0.3)? R(0.2,1.1):0; // 前后错落
+      const x = side*(RIVER_HALF + 0.9 + setback);
+      houses.push({x,z:z-w/2, side, w,d,h,ridgeH, kind: rnd()<0.5?0:1, floors: two?2:1, seed:rnd()});
+      z -= (w+gap);
+      i++;
+    }
+  }
+}
+layoutHouses();
+
+// lanterns (warm point lights) — along both quays + a few hanging under eaves
+const lanterns=[];
+function layoutLanterns(){
+  for(let s=0;s<2;s++){
+    const side=s===0?-1:1;
+    let z=4.0;
+    for(let i=0;i<15;i++){
+      const x=side*(RIVER_HALF+0.55);
+      const y=BANK_Y+2.55+R(0,0.5);
+      lanterns.push({x,y,z,ph:R(0,6.28),sway:R(0.6,1.2),kind:0});
+      z-=R(4.0,6.2);
+    }
+  }
+  // extra lanterns hanging from house eaves (both sides)
+  for(let i=0;i<6;i++){
+    const hh=houses[(i*5+3)%houses.length];
+    lanterns.push({x:hh.x+(-hh.side)*(0.5),y:BANK_Y+hh.h-0.55,z:hh.z+hh.w*0.5,ph:R(0,6.28),sway:R(0.6,1.2),kind:0});
+  }
+}
+layoutLanterns();
+
+// ------------------------------ static world mesh ----------------------------
+const world=new Mesh();
+function buildWorld(){
+  // water is drawn separately. Build quays + streets + far banks.
+  for(const side of [-1,1]){
+    const xe=side*RIVER_HALF, xo=side*(RIVER_HALF+0.9+STREET_W+8);
+    // quay vertical wall
+    M_wall(world, xe, xo, side);
+    // stone steps down to the water (河埠头) at a few places
+    for(let k=0;k<4;k++){
+      const z=-5-k*13+R(0,3);
+      for(let st=0;st<4;st++){
+        world.box(xe-side*(0.16+st*0.30), BANK_Y-0.10-st*0.14, z, 0.32, 0.16, 2.2-st*0.2, STONE, 0);
+      }
+    }
+  }
+  // ground plane (cobblestone street) - one big quad per side, shaded procedurally
+  for(const side of [-1,1]){
+    const xe=side*RIVER_HALF, xo=side*(RIVER_HALF+0.9+STREET_W+8);
+    const xa=Math.min(xe,xo), xb=Math.max(xe,xo);
+    world.quad([xa,BANK_Y,40],[xb,BANK_Y,40],[xb,BANK_Y,-140],[xa,BANK_Y,-140],[0,1,0],[0.5,0.5,0.52],5);
+  }
+  // houses
+  for(const hh of houses) buildHouse(world,hh);
+}
+function M_wall(M,xe,xo,side){
+  // quay wall from water (y=-0.4) to BANK_Y along z
+  const xa=Math.min(xe,xo), xb=Math.max(xe,xo);
+  const NX=8, NZ=40;
+  for(let i=0;i<NZ;i++){
+    const za=lerp(40,-140,i/NZ), zb=lerp(40,-140,(i+1)/NZ);
+    for(let j=0;j<NX;j++){
+      const xa2=lerp(xa,xb,j/NX), xb2=lerp(xa,xb,(j+1)/NX);
+      const sh=0.75+0.35*rnd();
+      M.quad([xa2,-0.4,zb],[xb2,-0.4,zb],[xb2,BANK_Y,zb],[xa2,BANK_Y,zb],[0,0,1],[STONE[0]*sh,STONE[1]*sh,STONE[2]*sh],0);
+    }
+  }
+  // quay face (the side facing the river)
+  for(let i=0;i<NZ;i++){
+    const za=lerp(40,-140,i/NZ), zb=lerp(40,-140,(i+1)/NZ);
+    const sh=0.7+0.3*rnd();
+    M.quad([xe,-0.4,za],[xe,-0.4,zb],[xe,BANK_Y,zb],[xe,BANK_Y,za],[-side,0,0],[STONE[0]*sh,STONE[1]*sh,STONE[2]*sh],0);
+  }
+  // quay edge stone (slightly lighter lip)
+  M.box(xe+side*0.18,BANK_Y+0.03,-50,0.36,0.08,180,[0.36,0.37,0.39],0);
+}
+buildWorld();
+
+// ------------------------------- boat ----------------------------------------
+const boat=new Mesh();
+function buildBoat(){
+  const L=7.2, W=1.45, H=0.42;
+  // hull: lofted cross-sections
+  const NS=14;
+  const sec=(t)=>{
+    const z=lerp(-L/2,L/2,t);
+    const w=W*(0.55+0.45*Math.sin(Math.PI*clamp(t*0.95+0.02,0,1)));
+    const lift=0.28*Math.pow(Math.abs(t-0.5)*2,2.6); // sheer rise at bow/stern
+    return {z,w,lift};
+  };
+  for(let i=0;i<NS;i++){
+    const a=sec(i/NS), b=sec((i+1)/NS);
+    const ya0=-0.10+a.lift, ya1=-0.10+b.lift;
+    const ta0=H+a.lift, ta1=H+b.lift;
+    // left side (x negative) and right side
+    world_quadHull(-1,a,b,ya0,ya1,ta0,ta1);
+    world_quadHull(1,a,b,ya0,ya1,ta0,ta1);
+    // deck
+    boat.quad([-a.w,ta0-0.16,a.z],[a.w,ta0-0.16,a.z],[b.w,ta1-0.16,b.z],[-b.w,ta1-0.16,b.z],[0,1,0],[0.16,0.10,0.06],6);
+  }
+  // arched awning (乌篷) — half-cylinder bamboo canopy
+  const az0=-1.6, az1=1.5, ar=W*0.98, ay=H-0.02, ah=1.05;
+  const NA=14, NZ2=8;
+  for(let i=0;i<NA;i++){
+    const a0=Math.PI*i/NA, a1=Math.PI*(i+1)/NA;
+    for(let j=0;j<NZ2;j++){
+      const z0=lerp(az0,az1,j/NZ2), z1=lerp(az0,az1,(j+1)/NZ2);
+      const p=(a,z)=>[Math.cos(a)*ar, ay+Math.sin(a)*ah, z];
+      const sh=0.75+0.5*((j%2)?1:0);
+      const c=[0.06*sh,0.065*sh,0.075*sh];
+      const n=[Math.cos((a0+a1)/2),Math.sin((a0+a1)/2),0];
+      boat.quad(p(a0,z0),p(a1,z0),p(a1,z1),p(a0,z1),n,c,6);
+      // inner side (dark)
+      boat.quad(p(a1,z0),p(a0,z0),p(a0,z1),p(a1,z1),[-n[0],-n[1],0],[0.03,0.03,0.035],6);
+    }
+  }
+  // awning end caps (half discs, dark)
+  for(const zz of [az0,az1]){
+    for(let i=0;i<NA;i++){
+      const a0=Math.PI*i/NA,a1=Math.PI*(i+1)/NA;
+      const p=(a)=>[Math.cos(a)*ar,ay+Math.sin(a)*ah,zz];
+      const c=[0.04,0.04,0.045];
+      const n=[0,0,zz===az0?-1:1];
+      if(zz===az0) boat.tri([0,ay,zz],p(a1),p(a0),n,c,6);
+      else boat.tri([0,ay,zz],p(a0),p(a1),n,c,6);
+    }
+  }
+  // bamboo ribs on the awning
+  for(let j=0;j<=NZ2;j+=2){
+    const z=lerp(az0,az1,j/NZ2);
+    for(let i=0;i<NA;i++){
+      const a0=Math.PI*i/NA,a1=Math.PI*(i+1)/NA;
+      const r=0.035;
+      boat.cyl([Math.cos(a0)*(ar+r),ay+Math.sin(a0)*(ah+r),z],[Math.cos(a1)*(ar+r),ay+Math.sin(a1)*(ah+r),z],r,5,[0.20,0.17,0.10],6,false);
+    }
+  }
+  // bow post + pole (橹/篙)
+  boat.box(0,H+0.55,-L/2+0.25,0.07,1.1,0.07,WOOD,6);
+  boat.cyl([0,H+0.05,-L/2+0.5],[0.35,H+1.25,-L/2-0.55],0.03,5,WOODD,6,false);
+  // lantern on bow (船头灯)
+  boat.box(0,H+0.95,-L/2+0.42,0.22,0.28,0.22,[1.0,0.62,0.22],8);
+  boat.box(0,H+0.95,-L/2+0.42,0.26,0.05,0.26,WOODD,6);
+  // stern oar
+  boat.cyl([0,H+0.2,L/2-0.3],[0.9,0.25,L/2+1.6],0.035,5,WOODD,6,false);
+  // small cargo boxes
+  boat.box(-0.2,H+0.05,-1.9,0.5,0.3,0.5,[0.13,0.10,0.07],6);
+}
+function world_quadHull(sgn,a,b,ya0,ya1,ta0,ta1){
+  const n=[sgn*0.8,-0.6,0];
+  const c=[0.10,0.07,0.05];
+  boat.quad([sgn*a.w*0.55,ya0,a.z],[sgn*a.w*0.55,ya1,b.z],[sgn*b.w,ta1,b.z],[sgn*a.w,ta0,a.z],n,c,6);
+  boat.quad([sgn*a.w,ta0,a.z],[sgn*b.w,ta1,b.z],[sgn*b.w*0.55,ya1,b.z],[sgn*a.w*0.55,ya0,a.z],n,c,6);
+}
+buildBoat();
+
+// --------------------------- lantern geometry --------------------------------
+const lanternMesh=new Mesh();
+function buildLanternMesh(){
+  const seg=10, rings=6, rx=0.20, ry=0.26;
+  for(let i=0;i<rings;i++){
+    const t0=i/rings,t1=(i+1)/rings;
+    const a0=(t0-0.5)*Math.PI*0.95,a1=(t1-0.5)*Math.PI*0.95;
+    const y0=Math.sin(a0)*ry,y1=Math.sin(a1)*ry;
+    const r0=Math.cos(a0)*rx,r1=Math.cos(a1)*rx;
+    for(let j=0;j<seg;j++){
+      const b0=j/seg*Math.PI*2,b1=(j+1)/seg*Math.PI*2;
+      const p=(r,y,b)=>[Math.cos(b)*r,y,Math.sin(b)*r];
+      const n=[Math.cos((b0+b1)/2),0,Math.sin((b0+b1)/2)];
+      lanternMesh.quad(p(r0,y0,b0),p(r0,y0,b1),p(r1,y1,b1),p(r1,y1,b0),n,RED,3);
+    }
+  }
+  // caps + tassel
+  lanternMesh.box(0,ry+0.03,0,0.16,0.06,0.16,[0.12,0.07,0.03],2);
+  lanternMesh.box(0,-ry-0.03,0,0.16,0.06,0.16,[0.12,0.07,0.03],2);
+  lanternMesh.box(0,-ry-0.22,0,0.03,0.32,0.03,[0.75,0.12,0.05],3);
+  // string
+  lanternMesh.box(0,ry+0.45,0,0.015,0.85,0.015,[0.05,0.04,0.04],2);
+}
+buildLanternMesh();
+
+// ------------------------------ shaders --------------------------------------
+const VS_WORLD=`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNrm;
+layout(location=2) in vec3 aCol;
+layout(location=3) in float aMat;
+uniform mat4 uVP; uniform vec3 uCam; uniform float uTime;
+uniform mat4 uModel; uniform float uUseModel; uniform float uMirror;
+out vec3 vPos; out vec3 vNrm; out vec3 vCol; out float vMat; out vec3 vWPos;
+void main(){
+  vec4 wp = uUseModel>0.5 ? uModel*vec4(aPos,1.0) : vec4(aPos,1.0);
+  vec3 n = uUseModel>0.5 ? mat3(uModel)*aNrm : aNrm;
+  vWPos=wp.xyz; vPos=wp.xyz; vNrm=normalize(n); vCol=aCol; vMat=aMat;
+  vec4 mp = wp; if(uMirror>0.5) mp.y = -mp.y;
+  gl_Position = uVP*mp;
+}`;
+
+const FS_WORLD=`#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNrm; in vec3 vCol; in float vMat; in vec3 vWPos;
+uniform vec3 uCam; uniform float uTime; uniform vec2 uRes;
+uniform vec4 uLights[40];   // xyz + radius
+uniform int uNumLights;
+uniform vec3 uLightCol;
+uniform float uMirror;
+out vec4 o;
+
+float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p*=2.03; a*=0.5;} return s; }
+
+vec3 fogCol(vec3 dir){
+  // cold blue night haze with a faint moon glow high up
+  float h = clamp(dir.y*0.5+0.5,0.0,1.0);
+  vec3 base = mix(vec3(0.045,0.062,0.095), vec3(0.075,0.105,0.155), smoothstep(0.35,0.9,h));
+  vec3 md = normalize(vec3(-0.28,0.42,-1.0));
+  float m = max(dot(normalize(dir),md),0.0);
+  base += vec3(0.10,0.13,0.18)*pow(m,10.0) + vec3(0.20,0.24,0.30)*pow(m,220.0);
+  return base;
+}
+
+void main(){
+  vec3 P = vWPos;
+  vec3 N = normalize(vNrm);
+  vec3 V = normalize(uCam - P);
+  float mat = vMat;
+  vec3 base = vCol;
+  bool front = gl_FrontFacing; if(uMirror>0.5) front = !front;
+  if(!front){ N = -N; base *= 0.14; }   // undersides / back faces stay dark
+  vec3 spec = vec3(0.0);
+  float wet = 0.0;
+
+  // --- procedural material detail
+  if(mat < 0.5){
+    // plaster wall: rain streaks + grime toward the bottom + damp patches
+    float n = fbm(P.yz*vec2(0.9,0.9) + vec2(0.0,0.0));
+    float streak = fbm(vec2(P.z*3.0, P.y*0.35));
+    base *= 0.82 + 0.28*n;
+    base *= 1.0 - 0.35*smoothstep(0.45,0.9,streak);
+    float low = smoothstep(2.4, 0.3, P.y - 0.55);
+    base *= 1.0 - 0.30*low*n;
+    wet = 0.35;
+  } else if(mat < 1.5){
+    // roof tiles: running-bond tile pattern
+    vec2 uv = vec2(P.z*3.2, P.x*3.2);
+    float row = fract(uv.y*1.0);
+    float col = fract(uv.x*0.5 + floor(uv.y)*0.5);
+    float t = smoothstep(0.0,0.12,row)*smoothstep(1.0,0.86,row);
+    float c2 = smoothstep(0.0,0.10,col)*smoothstep(1.0,0.90,col);
+    base *= 0.55 + 0.65*t*c2;
+    wet = 0.8;
+  } else if(mat < 2.5){
+    // wood
+    float g = fbm(vec2(P.z*9.0, P.y*1.6));
+    base *= 0.75 + 0.5*g;
+    wet = 0.3;
+  } else if(mat < 3.5){
+    // red lantern: emissive, glowing
+    vec3 em = vec3(1.0,0.30,0.08)*1.6 + vec3(1.0,0.75,0.35)*0.5*pow(max(dot(N,V),0.0),2.0);
+    o = vec4(mix(fogCol(-V)*0.6+em, em, 0.9),1.0); return;
+  } else if(mat < 4.5){
+    // warm lit window: emissive with lattice flicker
+    float fl = 0.85 + 0.15*sin(uTime*3.0 + P.z*2.1) * hash(floor(P.zy*2.0));
+    vec3 em = vCol*1.25*fl;
+    o = vec4(em,1.0); return;
+  } else if(mat < 5.5){
+    // wet cobblestone (青石板)
+    vec2 uv = P.xz*vec2(1.15,1.15);
+    uv.x += 0.5*floor(uv.y);
+    vec2 id = floor(uv); vec2 f = fract(uv);
+    float edge = smoothstep(0.0,0.06,f.x)*smoothstep(1.0,0.94,f.x)*smoothstep(0.0,0.07,f.y)*smoothstep(1.0,0.93,f.y);
+    float h = hash(id);
+    base = mix(vec3(0.085,0.095,0.11), vec3(0.19,0.20,0.22), h*0.8+0.2);
+    base *= 0.35+0.65*edge;
+    // puddles: low-frequency mask
+    float pud = smoothstep(0.52,0.68,fbm(P.xz*0.42));
+    wet = mix(0.55,1.0,pud);
+    base *= mix(1.0,0.55,pud);
+    // normal perturbation
+    vec2 dn = (vec2(vnoise(P.xz*6.0),vnoise(P.xz*6.0+7.3))-0.5)*0.22*(1.0-pud);
+    N = normalize(N + vec3(dn.x,0.0,dn.y));
+  } else if(mat < 6.5){
+    // boat hull / awning
+    float g = fbm(vec2(P.z*7.0,P.y*3.0));
+    base *= 0.7+0.6*g;
+    wet = 0.5;
+  } else {
+    // boat lantern (emissive warm)
+    o = vec4(vec3(1.0,0.66,0.26)*1.9,1.0); return;
+  }
+
+  // --- lighting: cold ambient (moon) + warm lanterns
+  vec3 amb = vec3(0.105,0.140,0.195);
+  float ndl = max(dot(N, normalize(vec3(-0.25,0.8,0.35))),0.0);
+  vec3 col = base*(amb + vec3(0.13,0.17,0.24)*ndl);
+  // sky reflection on wet surfaces
+  vec3 Rf = reflect(-V,N);
+  float fres = pow(1.0-max(dot(N,V),0.0), 4.0);
+  vec3 skyR = fogCol(Rf);
+  col += skyR*(0.15+0.85*fres)*wet*0.9;
+
+  vec3 warm = vec3(0.0);
+  for(int i=0;i<uNumLights;i++){
+    vec3 lp = uLights[i].xyz;
+    float r = uLights[i].w;
+    if(abs(lp.z-P.z) > r) continue;           // cheap reject: lanterns are z-sorted bands
+    vec3 d = lp - P; float dist = length(d);
+    if(dist > r) continue;
+    float att = 1.0/(1.0+dist*dist*0.24);
+    att *= smoothstep(r, r*0.25, dist);
+    float nl = max(dot(N, d/dist),0.0);
+    vec3 lc = vec3(1.0,0.50,0.20);
+    warm += lc*att*(nl*0.85+0.25);
+    // specular streak (wet ground)
+    vec3 Hh = normalize(d/dist + V);
+    float sp = pow(max(dot(N,Hh),0.0), mix(18.0, 90.0, wet));
+    warm += lc*att*sp*wet*3.0;
+  }
+  col += base*warm*1.6 + warm*wet*0.10;
+
+  // --- fog
+  float dist = length(P - uCam);
+  float fogAmt = 1.0 - exp(-dist*0.0115);
+  fogAmt = clamp(fogAmt + (1.0-exp(-max(0.0,P.y-2.0)*0.02))*0.05,0.0,1.0);
+  vec3 fc = fogCol(-V);
+  col = mix(col, fc, fogAmt);
+  o = vec4(col,1.0);
+}`;
+
+// water surface (drawn after mirrored scene, blends over the reflection)
+const VS_WATER=`#version 300 es
+layout(location=0) in vec2 aPos;
+uniform mat4 uVP; uniform float uY;
+out vec3 vW;
+void main(){ vW=vec3(aPos.x,uY,aPos.y); gl_Position=uVP*vec4(vW,1.0); }`;
+
+const FS_WATER=`#version 300 es
+precision highp float;
+in vec3 vW; uniform vec3 uCam; uniform float uTime; uniform vec2 uRes; uniform mat4 uVP;
+uniform vec4 uLights[40]; uniform int uNumLights; uniform sampler2D uTex;
+out vec4 o;
+float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+vec2 hash2(vec2 p){ return vec2(hash(p),hash(p+17.7)); }
+// expanding ring ripples from rain drops
+float ripple(vec2 p, float t){
+  vec2 g = floor(p); vec2 f = fract(p);
+  float acc=0.0;
+  for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+    vec2 o2=vec2(float(i),float(j));
+    vec2 c = o2 + hash2(g+o2);
+    float ph = fract(t*0.9 + hash(g+o2)*7.0);
+    float d = length(f-o2-c);
+    float rad = ph*0.85;
+    float ring = sin((d-rad)*34.0) * smoothstep(0.11,0.0,abs(d-rad)) * (1.0-ph)*(1.0-ph);
+    acc += ring;
+  }
+  return acc;
+}
+float wave(vec2 p, float t){
+  float h = 0.0;
+  h += sin(p.x*1.3 + t*1.1)*0.35;
+  h += sin(p.y*2.1 - t*1.6 + p.x*0.6)*0.30;
+  h += sin(p.y*5.3 + t*2.3 + p.x*1.7)*0.14;
+  h += (hash(floor(p*3.0)+floor(t*2.0))-0.5)*0.10;
+  return h;
+}
+void main(){
+  vec2 p = vW.xz;
+  vec3 V = normalize(uCam - vW);
+  float dist = length(uCam - vW);
+  // normal from waves + ripples
+  float e = 0.05;
+  float rp = 2.7;
+  float h0 = wave(p,uTime) + ripple(p*rp,uTime)*0.10;
+  float hx = wave(p+vec2(e,0.0),uTime) + ripple((p+vec2(e,0.0))*rp,uTime)*0.10;
+  float hz = wave(p+vec2(0.0,e),uTime) + ripple((p+vec2(0.0,e))*rp,uTime)*0.10;
+  float ripAmt = 0.45*exp(-dist*0.05) + 0.10;
+  vec3 N = normalize(vec3((h0-hx)/e*0.10*ripAmt*2.0, 1.0, (h0-hz)/e*0.10*ripAmt*2.0));
+  float fres = pow(1.0-max(dot(N,V),0.0),3.0);
+  // water body color: dark teal
+  vec3 body = vec3(0.010,0.022,0.032);
+  // lantern glints on water: long vertical streaks
+  vec3 glint = vec3(0.0);
+  vec2 suv = gl_FragCoord.xy/uRes;
+  for(int i=0;i<uNumLights;i++){
+    vec3 lp = uLights[i].xyz;
+    if(abs(lp.z-vW.z) > 30.0) continue;
+    vec3 d = lp - vW; float dl = length(d);
+    vec3 Rf = reflect(-V, N);
+    float s = max(dot(Rf, d/dl),0.0);
+    float sp = pow(s, 90.0)*1.4 + pow(s,18.0)*0.16;
+    float att = 1.0/(1.0+dl*dl*0.06);
+    glint += vec3(1.0,0.52,0.20)*sp*att*0.55;
+    // mirrored-light streak: screen-space column under each lantern
+    vec4 lc = uVP*vec4(lp.x,-lp.y,lp.z,1.0);
+    vec2 ls = lc.xy/max(lc.w,1e-3)*0.5+0.5;
+    float dx = (suv.x-ls.x)*uRes.x/uRes.y;
+    float dy = ls.y-suv.y;
+    float streak = exp(-dx*dx*2600.0)*smoothstep(-0.03,0.0,dy)*exp(-max(dy,0.0)*3.2);
+    float shimmer = 0.55+0.45*sin(p.y*9.0+uTime*3.1+float(i)*1.7)*sin(p.x*5.0-uTime*2.3);
+    glint += vec3(1.0,0.50,0.17)*streak*shimmer*0.42;
+  }
+  // mirrored scene reflection: vertical stretch + horizontal wobble
+  float wob = (wave(p+vec2(0.05,0.0),uTime)-wave(p-vec2(0.05,0.0),uTime))*0.10
+            + 0.008*sin(p.y*2.6+uTime*1.7) + 0.006*sin(p.y*7.0-uTime*2.9);
+  vec3 refl = vec3(0.0); float wsum = 0.0;
+  for(int k=0;k<7;k++){
+    float fk = float(k)-3.0;
+    float w = 1.0-abs(fk)*0.22;
+    vec2 uv = suv + vec2(wob*(1.0+abs(fk)*0.5), fk*0.016);
+    refl += texture(uTex, clamp(uv,vec2(0.002),vec2(0.998))).rgb*w;
+    wsum += w;
+  }
+  refl /= wsum;
+  // rain ripples breaking the reflection
+  float fogAmt = 1.0 - exp(-dist*0.0115);
+  vec3 col = mix(body, refl*0.50, clamp(0.12+fres*0.58,0.0,1.0));
+  col += vec3(0.09,0.12,0.16)*max(h0-hx,0.0)*0.10;
+  col += glint;
+  vec3 fc = vec3(0.05,0.07,0.105);
+  col = mix(col, fc, fogAmt);
+  o = vec4(col, 1.0);
+}`;
+
+// rain: instanced streaks, one buffer, no per-streak objects
+const VS_RAIN=`#version 300 es
+layout(location=0) in vec2 aCorner;      // x:-1..1 (across), y:0..1 (along)
+layout(location=1) in vec4 aSeed;         // x,z,phase,speed/len seed
+uniform mat4 uVP; uniform vec3 uCam; uniform float uTime; uniform vec2 uRes;
+uniform vec4 uLights[40]; uniform int uNumLights;
+out vec3 vCol; out float vAlpha; out float vAlong;
+void main(){
+  // domain: a box around the camera frustum in front
+  float t = uTime;
+  float sp = 15.0 + 9.0*aSeed.w;           // fall speed
+  float H = 15.0;                          // box height
+  float y = mod(aSeed.y*H - t*sp, H) - 0.2;   // -0.2 .. 14.8
+  // wrap in x/z around camera
+  float ZX = 70.0, ZR = 90.0;
+  float zz = mod(aSeed.z*ZR - uCam.z, ZR) - 78.0;   // relative to cam: -78..12
+  float xx = mod(aSeed.x*ZX - uCam.x + 0.0, ZX) - ZX*0.5;
+  vec3 base = vec3(uCam.x+xx, y, uCam.z+zz);
+  // wind drift
+  vec3 vel = normalize(vec3(0.16, -1.0, 0.05));
+  float len = (0.55 + 0.75*aSeed.w) * (0.6 + 0.9*smoothstep(30.0,0.0,-zz));
+  vec3 p0 = base;
+  vec3 p1 = base - vel*len;
+  vec3 wp = mix(p0, p1, aCorner.y);
+  // screen-space perpendicular for streak width
+  vec4 c0 = uVP*vec4(p0,1.0), c1 = uVP*vec4(p1,1.0);
+  vec2 s0 = c0.xy/max(c0.w,1e-4), s1 = c1.xy/max(c1.w,1e-4);
+  vec2 dir = normalize((s1-s0)*uRes + vec2(1e-6,0.0));
+  vec2 nrm = vec2(-dir.y, dir.x);
+  float dist = max(c0.w, 0.05);
+  float wpx = 0.9 + 0.5*smoothstep(20.0,0.0,dist);   // px half-width
+  vec4 c = mix(c0,c1,aCorner.y);
+  c.xy += nrm*aCorner.x*wpx/uRes*2.0*c.w;
+  gl_Position = c;
+
+  // warm tint from nearby lanterns
+  float warm = 0.0;
+  for(int i=0;i<uNumLights;i++){
+    vec3 d = uLights[i].xyz - base; d.y *= 0.6;
+    float dl = length(d);
+    warm += 1.0/(1.0+dl*dl*0.55) * smoothstep(15.0, 1.0, dl);
+  }
+  warm = clamp(warm*2.2, 0.0, 1.0);
+  vec3 cold = vec3(0.62,0.72,0.86);
+  vec3 warmc = vec3(1.0,0.60,0.24);
+  vCol = mix(cold, warmc, warm) * (0.55 + 0.9*warm);
+  float fade = smoothstep(80.0, 6.0, dist) * smoothstep(0.3, 2.2, dist);
+  vAlpha = (0.16 + 0.34*warm) * fade * (0.5+0.5*aSeed.w);
+  vAlong = aCorner.y;
+}`;
+
+const FS_RAIN=`#version 300 es
+precision highp float;
+in vec3 vCol; in float vAlpha; in float vAlong;
+out vec4 o;
+void main(){
+  float a = vAlpha * smoothstep(0.0,0.25,vAlong) * smoothstep(1.0,0.6,vAlong);
+  o = vec4(vCol*a, a);
+}`;
+
+// post: bloom-ish glow + vignette + grade
+const VS_POST=`#version 300 es
+layout(location=0) in vec2 aPos;
+out vec2 vUV;
+void main(){ vUV=aPos*0.5+0.5; gl_Position=vec4(aPos,0.0,1.0); }`;
+const FS_POST=`#version 300 es
+precision highp float;
+in vec2 vUV; uniform sampler2D uTex; uniform vec2 uRes; uniform float uTime;
+out vec4 o;
+void main(){
+  vec2 px = 1.0/uRes;
+  vec3 c = texture(uTex,vUV).rgb;
+  // cheap bloom: 8 taps
+  vec3 b = vec3(0.0);
+  for(int i=0;i<4;i++){
+    float a = float(i)*1.5707963 + 0.4;
+    vec2 d = vec2(cos(a),sin(a));
+    b += texture(uTex, vUV + d*px*4.0).rgb;
+    b += texture(uTex, vUV + d*px*9.0).rgb*0.6;
+  }
+  b /= 6.4;
+  vec3 bright = max(b - vec3(0.30), vec3(0.0));
+  c += bright*1.5;
+  // vignette
+  vec2 q = vUV-0.5; q.x*=uRes.x/uRes.y*0.85;
+  float v = smoothstep(1.05,0.25,length(q)*1.55);
+  c *= mix(0.55,1.0,v);
+  // grade: cold shadows, warm highlights
+  float l = dot(c, vec3(0.299,0.587,0.114));
+  c = mix(c*vec3(0.92,0.98,1.08), c*vec3(1.06,1.0,0.92), smoothstep(0.15,0.6,l));
+  // tonemap + gamma
+  c = c/(c+0.85)*1.35;
+  c = pow(clamp(c,0.0,1.0), vec3(0.88));
+  // dither
+  float n = fract(sin(dot(vUV*uRes, vec2(12.9898,78.233)))*43758.5453);
+  c += (n-0.5)/255.0;
+  o = vec4(c,1.0);
+}`;
+
+// ------------------------------- GL setup ------------------------------------
+const canvas=document.getElementById('gl');
+const gl=canvas.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+if(!gl){document.getElementById('hud').textContent='WebGL2 not available';throw new Error('no webgl2');}
+function compile(type,src){
+  const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){const log=gl.getShaderInfoLog(s);console.error(log);throw new Error('shader: '+log);}
+  return s;
+}
+function program(vs,fs){
+  const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){throw new Error('link: '+gl.getProgramInfoLog(p));}
+  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const inf=gl.getActiveUniform(p,i);const nm=inf.name.replace(/\[0\]$/,'');u[nm]=gl.getUniformLocation(p,inf.name);}
+  return {p,u};
+}
+const pWorld=program(VS_WORLD,FS_WORLD);
+const pWater=program(VS_WATER,FS_WATER);
+const pRain=program(VS_RAIN,FS_RAIN);
+const pPost=program(VS_POST,FS_POST);
+
+const worldGL=world.build(gl);
+const boatGL=boat.build(gl);
+const lanternGL=lanternMesh.build(gl);
+
+// fullscreen/water quad
+const quadVAO=gl.createVertexArray();gl.bindVertexArray(quadVAO);
+const quadBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,quadBuf);
+// water: x in [-12,12], z in [10,-140]
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-12,40, 12,40, 12,-140, -12,40, 12,-140, -12,-140]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+// post quad
+const postVAO=gl.createVertexArray();gl.bindVertexArray(postVAO);
+const postBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,postBuf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+gl.bindVertexArray(null);
+
+// rain instances
+const N_RAIN=42000;
+const rainVAO=gl.createVertexArray();gl.bindVertexArray(rainVAO);
+const rainCorner=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,rainCorner);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,0, 1,0, 1,1, -1,0, 1,1, -1,1]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+const rainSeed=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,rainSeed);
+const seedArr=new Float32Array(N_RAIN*4);
+for(let i=0;i<N_RAIN;i++){seedArr[i*4]=rnd();seedArr[i*4+1]=rnd();seedArr[i*4+2]=rnd();seedArr[i*4+3]=rnd();}
+gl.bufferData(gl.ARRAY_BUFFER,seedArr,gl.STATIC_DRAW);
+gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);
+gl.vertexAttribDivisor(1,1);
+gl.bindVertexArray(null);
+
+// FBO (scene) + reflection FBO
+function makeTarget(w,h){
+  const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  const rb=gl.createRenderbuffer();gl.bindRenderbuffer(gl.RENDERBUFFER,rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,w,h);
+  const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,rb);
+  return {fb,tex,rb,w,h};
+}
+let scene=null, refl=null;
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,1.5);
+  const w=Math.max(2,Math.floor(innerWidth*dpr)), h=Math.max(2,Math.floor(innerHeight*dpr));
+  if(scene && scene.w===w && scene.h===h) return;
+  canvas.width=w;canvas.height=h;
+  if(scene){gl.deleteTexture(scene.tex);gl.deleteFramebuffer(scene.fb);gl.deleteRenderbuffer(scene.rb);
+            gl.deleteTexture(refl.tex);gl.deleteFramebuffer(refl.fb);gl.deleteRenderbuffer(refl.rb);}
+  scene=makeTarget(w,h);
+  refl=makeTarget(Math.max(2,w>>1),Math.max(2,h>>1));
+}
+resize();addEventListener('resize',resize);
+
+// --------------------------- animation state ---------------------------------
+const lightData=new Float32Array(40*4);
+let boatZ=-14.0, boatX=0.0, boatPhase=0;
+const camPos=new Float32Array(CAM_POS), camTgt=new Float32Array(CAM_TGT);
+let view=null, aspect=1.0, BM=null, nl=0;
+
+function boatModel(t){
+  // slow glide along the river, bobbing and rolling
+  const bob=Math.sin(t*1.25)*0.045, roll=Math.sin(t*0.95+1.0)*0.045, pitch=Math.sin(t*1.1)*0.018;
+  const cr=Math.cos(roll),sr=Math.sin(roll),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  const o=new Float32Array(16);
+  // R = Rz(roll)*Rx(pitch)
+  o[0]=cr; o[1]=sr; o[2]=0; o[3]=0;
+  o[4]=-sr*sp; o[5]=cr*cp; o[6]=sp; o[7]=0;
+  o[8]=-sr*cp; o[9]=-cr*sp; o[10]=cp; o[11]=0;
+  o[12]=boatX; o[13]=0.02+bob; o[14]=boatZ; o[15]=1;
+  return o;
+}
+
+function setLights(lightArr,count){
+  for(const pr of [pWorld,pWater,pRain]){
+    if(pr.u.uLights){gl.uniform4fv(pr.u.uLights,lightArr);}
+    if(pr.u.uNumLights) gl.uniform1i(pr.u.uNumLights,count);
+  }
+}
+
+let lastT=performance.now(), simT=0, frames=0, fpsT=0;
+const fpsEl=document.getElementById('fps');
+
+function frame(now){
+  const dt=Math.min(0.05,(now-lastT)/1000); lastT=now; simT+=dt;
+  frames++; fpsT+=dt;
+  if(fpsT>0.5){ fpsEl.textContent=(frames/fpsT).toFixed(0); frames=0; fpsT=0; }
+  resize();
+  const W=scene.w,H=scene.h; aspect=W/H;
+  // camera: slow sway
+  const t=simT;
+  camPos[0]=CAM_POS[0]+Math.sin(t*0.21)*0.35;
+  camPos[1]=CAM_POS[1]+Math.sin(t*0.33)*0.05;
+  view=m4lookAt(camPos,camTgt,[0,1,0]);
+  const proj=m4perspective(50*Math.PI/180,aspect,0.1,300);
+  const VP=m4mul(proj,view);
+
+  // boat motion: slowly rowing away, looping
+  boatZ = -4.0 - ((t*0.55) % 30.0);
+  boatX = Math.sin(t*0.17)*0.8;
+  BM=boatModel(t);
+
+  // lights: lanterns + boat lantern
+  nl=Math.min(40,lanterns.length+1);
+  for(let i=0;i<lanterns.length && i<39;i++){
+    const L=lanterns[i];
+    const sw=Math.sin(t*1.3+L.ph)*0.05*L.sway;
+    lightData[i*4]=L.x+sw; lightData[i*4+1]=L.y; lightData[i*4+2]=L.z; lightData[i*4+3]=13.0;
+  }
+  {
+    const i=lanterns.length;
+    // boat lantern world position (bow, at z=-L/2+0.42 local)
+    const lz=boatZ-3.6+0.42;
+    lightData[i*4]=boatX; lightData[i*4+1]=0.02+Math.sin(t*1.25)*0.045+1.37; lightData[i*4+2]=lz; lightData[i*4+3]=12.0;
+  }
+
+  gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);
+  gl.disable(gl.BLEND);
+
+  // ---- pass 1: mirrored scene -> reflection target
+  gl.bindFramebuffer(gl.FRAMEBUFFER,refl.fb);
+  gl.viewport(0,0,refl.w,refl.h);
+  gl.clearColor(0.04,0.055,0.085,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  drawSky(VP,t,-1.0);
+  drawScene(VP,t,1.0,refl.w,refl.h);
+
+  // ---- pass 2: main scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER,scene.fb);
+  gl.viewport(0,0,W,H);
+  gl.clearColor(0.04,0.055,0.085,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  drawSky(VP,t,1.0);
+  drawScene(VP,t,0.0,W,H);
+
+  // ---- water: composite reflection texture with distortion + ripples
+  gl.useProgram(pWater.p);
+  gl.uniformMatrix4fv(pWater.u.uVP,false,VP);
+  gl.uniform3fv(pWater.u.uCam,camPos);
+  gl.uniform1f(pWater.u.uTime,t);
+  gl.uniform2f(pWater.u.uRes,W,H);
+  gl.uniform4fv(pWater.u.uLights,lightData);gl.uniform1i(pWater.u.uNumLights,nl);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,refl.tex);
+  gl.uniform1i(pWater.u.uTex,0);
+  gl.bindVertexArray(quadVAO);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+
+  // ---- rain
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.useProgram(pRain.p);
+  gl.uniformMatrix4fv(pRain.u.uVP,false,VP);
+  gl.uniform3fv(pRain.u.uCam,camPos);
+  gl.uniform1f(pRain.u.uTime,t);
+  gl.uniform2f(pRain.u.uRes,W,H);
+  gl.uniform4fv(pRain.u.uLights,lightData);gl.uniform1i(pRain.u.uNumLights,nl);
+  gl.bindVertexArray(rainVAO);
+  gl.drawArraysInstanced(gl.TRIANGLES,0,6,N_RAIN);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  // ---- post
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.viewport(0,0,W,H);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(pPost.p);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,scene.tex);
+  gl.uniform1i(pPost.u.uTex,0);
+  gl.uniform2f(pPost.u.uRes,W,H);
+  gl.uniform1f(pPost.u.uTime,t);
+  gl.bindVertexArray(postVAO);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+
+  requestAnimationFrame(frame);
+}
+
+// sky: fullscreen quad, depth off, drawn first
+const VS_SKY=`#version 300 es
+layout(location=0) in vec2 aPos;
+uniform vec3 uCamF; uniform vec3 uCamR; uniform vec3 uCamU; uniform vec2 uTan;
+out vec3 vDir;
+void main(){
+  vDir = uCamF + uCamR*aPos.x*uTan.x + uCamU*aPos.y*uTan.y;
+  gl_Position = vec4(aPos,1.0,1.0);
+}`;
+const FS_SKY=`#version 300 es
+precision highp float;
+in vec3 vDir; uniform float uTime; uniform float uFlipY;
+out vec4 o;
+float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p*=2.02; a*=0.5;} return s; }
+void main(){
+  vec3 d = normalize(vDir); d.y *= uFlipY;
+  float h = clamp(d.y*0.5+0.5,0.0,1.0);
+  vec3 col = mix(vec3(0.045,0.062,0.095), vec3(0.075,0.105,0.155), smoothstep(0.35,0.9,h));
+  // overcast clouds
+  vec2 cuv = d.xz/(max(d.y,0.05)+0.25);
+  float c = fbm(cuv*1.4 + vec2(uTime*0.012,0.0));
+  col *= 0.75 + 0.6*c;
+  // moon glow behind the clouds
+  vec3 md = normalize(vec3(-0.28,0.42,-1.0));
+  float m = max(dot(d,md),0.0);
+  col += vec3(0.10,0.13,0.18)*pow(m,10.0) + vec3(0.22,0.26,0.32)*pow(m,160.0);
+  // faint warm town glow at the horizon
+  col += vec3(0.10,0.055,0.02)*pow(1.0-abs(d.y),8.0);
+  o = vec4(col,1.0);
+}`;
+const pSky=program(VS_SKY,FS_SKY);
+function drawSky(VP,t,flipY){
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(pSky.p);
+  // camera basis from the view matrix
+  const f=[-view[2],-view[6],-view[10]], r=[view[0],view[4],view[8]], u=[view[1],view[5],view[9]];
+  gl.uniform3fv(pSky.u.uCamF,f);gl.uniform3fv(pSky.u.uCamR,r);gl.uniform3fv(pSky.u.uCamU,u);
+  gl.uniform2f(pSky.u.uTan,Math.tan(25*Math.PI/180)*aspect,Math.tan(25*Math.PI/180));
+  gl.uniform1f(pSky.u.uTime,t);
+  gl.uniform1f(pSky.u.uFlipY,flipY);
+  gl.bindVertexArray(postVAO);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+  gl.enable(gl.DEPTH_TEST);
+}
+
+// world + boat + lanterns; mirror=1 flips y for the reflection pass
+const lanM=new Float32Array(16);
+function drawScene(VP,t,mirror,tw,th){
+  gl.useProgram(pWorld.p);
+  gl.uniformMatrix4fv(pWorld.u.uVP,false,VP);
+  gl.uniform3fv(pWorld.u.uCam,camPos);
+  gl.uniform1f(pWorld.u.uTime,t);
+  gl.uniform2f(pWorld.u.uRes,tw,th);
+  gl.uniform1f(pWorld.u.uMirror,mirror);
+  gl.uniform1f(pWorld.u.uUseModel,0.0);
+  gl.uniform4fv(pWorld.u.uLights,lightData);gl.uniform1i(pWorld.u.uNumLights,nl);
+  gl.bindVertexArray(worldGL.vao);
+  gl.drawArrays(gl.TRIANGLES,0,worldGL.count);
+  gl.uniform1f(pWorld.u.uUseModel,1.0);
+  gl.uniformMatrix4fv(pWorld.u.uModel,false,BM);
+  gl.bindVertexArray(boatGL.vao);
+  gl.drawArrays(gl.TRIANGLES,0,boatGL.count);
+  gl.bindVertexArray(lanternGL.vao);
+  lanM.fill(0);lanM[0]=1;lanM[5]=1;lanM[10]=1;lanM[15]=1;
+  for(let i=0;i<lanterns.length;i++){
+    const L=lanterns[i];
+    lanM[12]=L.x+Math.sin(t*1.3+L.ph)*0.05*L.sway;lanM[13]=L.y;lanM[14]=L.z;
+    gl.uniformMatrix4fv(pWorld.u.uModel,false,lanM);
+    gl.drawArrays(gl.TRIANGLES,0,lanternGL.count);
+  }
+  lanM[12]=boatX;lanM[13]=0.02+Math.sin(t*1.25)*0.045+1.37;lanM[14]=boatZ-3.6+0.42;
+  gl.uniformMatrix4fv(pWorld.u.uModel,false,lanM);
+  gl.drawArrays(gl.TRIANGLES,0,lanternGL.count);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

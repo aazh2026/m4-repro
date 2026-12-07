@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>03 · 黑洞 — 广义相对论光线步进</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+#h{position:fixed;left:18px;bottom:14px;font:12px/1.4 -apple-system,system-ui,sans-serif;color:#d8c4ac;opacity:.5;letter-spacing:.1em;pointer-events:none}
+#e{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#d8c4ac;font:14px system-ui,sans-serif}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="h">03 · BLACK HOLE · KERR-LIKE GEODESIC RAY MARCHING</div>
+<div id="e">需要 WebGL2</div>
+<script>
+const cv=document.getElementById('c'),gl=cv.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+if(!gl){document.getElementById('e').style.display='flex';throw 0;}
+const VS=`#version 300 es
+in vec2 a;void main(){gl_Position=vec4(a,0,1);}`;
+const FS=`#version 300 es
+precision highp float;
+uniform vec2 uRes;uniform float uT,uPx;uniform int uSteps;
+out vec4 o;
+const float RIN=2.6,ROUT=9.,SPIN=.12;
+float h1(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+vec3 h3(vec3 p){return vec3(h1(p),h1(p+31.7),h1(p+57.3));}
+float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+ return mix(mix(mix(h1(i),h1(i+vec3(1,0,0)),f.x),mix(h1(i+vec3(0,1,0)),h1(i+vec3(1,1,0)),f.x),f.y),
+  mix(mix(h1(i+vec3(0,0,1)),h1(i+vec3(1,0,1)),f.x),mix(h1(i+vec3(0,1,1)),h1(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*vn(p);p=p*2.03+7.;a*=.5;}return s;}
+// procedural sky: 3 star layers on a 3D lattice + faint nebula
+vec3 sky(vec3 d){vec3 c=vec3(0);
+ for(int L=0;L<3;L++){
+  float sc=40.*pow(2.,float(L));
+  vec3 q=d*sc,ip=floor(q),fp=fract(q),h=h3(ip);
+  float m=h1(ip+9.1),sz=mix(.05,.11,h1(ip+4.7));
+  float rad=max(sz,uPx*sc*.9);
+  float s=1.-smoothstep(0.,rad,length(fp-(.3+.4*h)));
+  float b=pow(m,14.+9.*float(L))*min(1.,pow(sz/rad,1.5));
+  c+=mix(vec3(1,.78,.55),vec3(.65,.8,1),h1(ip+2.3))*b*s*3.;
+ }
+ float bd=exp(-pow(dot(d,normalize(vec3(.35,.9,.25)))*2.4,2.));
+ c+=vec3(.003,.007,.02)*pow(fbm(d*2.3+5.),2.)*1.4+vec3(.02,.014,.03)*bd*pow(fbm(d*6.+2.),2.5);
+ return c;}
+// thin accretion disk: Keplerian shear turbulence + Doppler beaming + gravitational redshift
+float dn(float ph,float r,float a){return fbm(vec3(cos(ph+a)*1.1,sin(ph+a)*1.1,r*2.6));}
+vec3 disk(vec3 hp,vec3 d,float r,out float al){
+ float ph=atan(hp.z,hp.x),w=sqrt(.5/r);
+ vec3 tg=vec3(-hp.z,0.,hp.x)/r;
+ float g=sqrt(1.-w*w)/(1.+w*dot(tg,d))*sqrt(1.-1./r);
+ float om=2.6/pow(r,1.5),t=uT*.3,a1=fract(t),a2=fract(t+.5);
+ float dens=mix(dn(ph,r,om*(a1-.5)*3.),dn(ph,r,om*(a2-.5)*3.),abs(2.*a1-1.));
+ dens=smoothstep(.28,.74,dens)*(.6+.4*sin(2.*ph+7.*log(r)-uT*.4));
+ float e=smoothstep(RIN,RIN+.6,r)*(1.-smoothstep(ROUT-3.5,ROUT,r));
+ float T=pow(RIN/r,.75)*g;
+ vec3 c=mix(vec3(1,.28,.05),vec3(1,.72,.32),smoothstep(.6,1.25,T));
+ c=mix(c,vec3(1,.96,.9),smoothstep(1.25,2.1,T));
+ al=clamp(e*(.25+1.4*dens),0.,1.);
+ return c*pow(RIN/r,2.2)*(.15+2.2*dens)*pow(g,3.)*e*2.4;}
+// null geodesic integration: a = -1.5 h^2 p / r^5 (rs=1) + Kerr-like frame dragging
+vec3 march(vec3 ro,vec3 rd){vec3 p=ro,v=rd,col=vec3(0);float A=0.;bool esc=false;
+ vec3 L=cross(p,v);float h2=dot(L,L);
+ for(int i=0;i<220;i++){
+  if(i>=uSteps||A>.96)break;
+  float r2=dot(p,p),r=sqrt(r2),ir=1./r,ir3=ir/r2;
+  float dt=clamp(.085*(r-.9),.012,1.7);
+  vec3 a=-1.5*h2*ir3*ir*ir*p+SPIN*2.*vec3(v.z,0.,-v.x)*ir3;
+  vec3 np=p+v*dt+.5*a*dt*dt;
+  v+=a*dt;
+  if(p.y*np.y<0.){
+   vec3 hp=mix(p,np,p.y/(p.y-np.y));float hr=length(hp.xz);
+   if(hr>RIN&&hr<ROUT){float al;vec3 e=disk(hp,v,hr,al);col+=(1.-A)*e;A+=(1.-A)*al;}
+  }
+  p=np;
+  if(dot(np,np)<1.)break;
+  if(r>30.&&dot(p,v)>0.){esc=true;break;}
+ }
+ if(esc)col+=(1.-A)*sky(normalize(v));
+ return col;}
+void main(){
+ vec2 uv=(gl_FragCoord.xy-.5*uRes)/uRes.y;
+ float az=uT*.06+.9,el=.13+.035*sin(uT*.11),dd=15.5-3.5*sin(uT*.05+.3);
+ vec3 ro=dd*vec3(cos(el)*cos(az),sin(el),cos(el)*sin(az));
+ vec3 f=normalize(-ro),rt=normalize(cross(vec3(0,1,0),f)),up=cross(f,rt);
+ vec3 rd=normalize(f*1.05+uv.x*rt+uv.y*up);
+ vec3 col=march(ro,rd);
+ float dl=length(uv);
+ col+=vec3(1,.55,.25)*.006*exp(-dl*3.5);
+ col+=vec3(1,.75,.45)*.03*exp(-abs(uv.y)*50.)*exp(-abs(uv.x)*1.1);
+ col=pow(1.-exp(-col*1.7),vec3(.4545));
+ col+=(h1(vec3(gl_FragCoord.xy,uT))-.5)/255.;
+ o=vec4(col,1);}`;
+const mk=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o;};
+const pr=gl.createProgram();gl.attachShader(pr,mk(gl.VERTEX_SHADER,VS));gl.attachShader(pr,mk(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);
+if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));
+gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const at=gl.getAttribLocation(pr,'a');gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
+const uR=gl.getUniformLocation(pr,'uRes'),uT=gl.getUniformLocation(pr,'uT'),uS=gl.getUniformLocation(pr,'uSteps'),uP=gl.getUniformLocation(pr,'uPx');
+let scale=.45,steps=100,ema=16,last=0,cool=0,bad=0,badT=-1e9,t0=0,n=0;
+const size=()=>{const d=Math.min(window.devicePixelRatio||1,2);cv.width=Math.max(64,Math.round(innerWidth*d*scale));cv.height=Math.max(36,Math.round(innerHeight*d*scale));};
+// adaptive quality: drop render scale first, then step count; climb back when frames hit vsync
+const tune=now=>{
+ if(ema>36){if(scale>.36){scale=Math.max(.35,scale*.75);bad=scale;badT=now;}else if(steps>64)steps=Math.max(64,steps-20);}
+ else if(ema<21){
+  if(steps<104)steps=Math.min(104,steps+12);
+  else if(scale<1&&(now-badT>5000||scale*1.25<bad*.93))scale=Math.min(1,scale*1.25);
+  else if(scale>=1&&steps<190)steps=Math.min(190,steps+15);}
+ size();};
+addEventListener('resize',size);
+document.addEventListener('visibilitychange',()=>{last=0;ema=16;});
+size();
+function loop(now){
+ requestAnimationFrame(loop);
+ if(!last){last=now;t0=now;}
+ const dt=now-last;last=now;
+ if(n++>3){ema=ema*.8+Math.min(dt,400)*.2;if(now-cool>450){cool=now;tune(now);}}
+ gl.viewport(0,0,cv.width,cv.height);
+ gl.uniform2f(uR,cv.width,cv.height);gl.uniform1f(uT,(now-t0)/1e3);gl.uniform1i(uS,steps);gl.uniform1f(uP,.952/cv.height);
+ gl.drawArrays(gl.TRIANGLES,0,3);}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
