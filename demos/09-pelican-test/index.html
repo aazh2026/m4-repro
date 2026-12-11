@@ -7,15 +7,38 @@
 <style>
   html,body{margin:0;height:100%;background:#0b1016;overflow:hidden;font-family:ui-monospace,Menlo,Consolas,monospace}
   canvas{display:block;width:100vw;height:100vh}
-  #hud{position:fixed;left:12px;bottom:10px;color:#cfe3f5;font-size:12px;letter-spacing:.04em;
-       background:rgba(8,14,22,.55);padding:5px 9px;border-radius:4px;pointer-events:none;
-       text-shadow:0 1px 2px rgba(0,0,0,.8)}
-  #err{position:fixed;left:12px;top:12px;color:#ff9a8a;font-size:12px;white-space:pre-wrap;max-width:70vw}
+  #panel{position:fixed;left:12px;top:12px;color:#cfe3f5;font-size:12px;line-height:1.62;
+         background:rgba(8,14,22,.64);padding:9px 12px;border-radius:6px;min-width:250px;
+         border:1px solid rgba(160,200,235,.2);pointer-events:none;text-shadow:0 1px 2px rgba(0,0,0,.8)}
+  #panel b{color:#ffe9a8;font-weight:600}
+  #bar{height:8px;border-radius:4px;background:rgba(255,255,255,.13);margin:4px 0 6px;overflow:hidden}
+  #barIn{height:100%;width:0;background:linear-gradient(90deg,#3fb6ff,#7dffb0 60%,#ffd24a)}
+  #hud{margin-top:5px;color:#9fc3e2;font-size:11px;max-width:300px}
+  #btns{position:fixed;left:12px;bottom:12px;display:flex;gap:8px}
+  #btns button{font:inherit;font-size:12px;color:#eaf4ff;background:rgba(20,34,52,.86);
+        border:1px solid rgba(160,200,235,.35);border-radius:5px;padding:6px 11px;cursor:pointer}
+  #btns button:hover{background:rgba(44,72,106,.94)}
+  #err{position:fixed;right:12px;bottom:12px;color:#ff9a8a;font-size:12px;white-space:pre-wrap;max-width:60vw}
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="hud">案例09 · WebGL2 · pelican</div>
+<div id="panel">
+  <div>案例09 · 鹈鹕测试装置 · 原生 WebGL2</div>
+  <div>鹈鹕状态：<b id="stP">站立</b></div>
+  <div>能量：<b id="stE">0%</b></div>
+  <div id="bar"><div id="barIn"></div></div>
+  <div>摆锤：<b id="stPe">0°</b>　滚轮：<b id="stW">0</b> 转/分</div>
+  <div>链条：<b id="stC">静止</b>　斜面：<b id="stR">24°</b></div>
+  <div>小球：<b id="stB">0.00</b> 米</div>
+  <div>鱼缸：<b id="stF">3 条鱼</b></div>
+  <div id="hud">装配中…</div>
+</div>
+<div id="btns">
+  <button id="bKick" tabindex="-1">启动摆锤</button>
+  <button id="bThrow" tabindex="-1">抛球上坡</button>
+  <button id="bReset" tabindex="-1">重置装置</button>
+</div>
 <div id="err"></div>
 <script>
 "use strict";
@@ -156,6 +179,25 @@ Mesh.prototype.plate=function(p0,p1,p2,p3,col,thick){
   var b2=this.n;
   for(var k2=0;k2<4;k2++)this.vert([P[k2][0]-nx*thick,P[k2][1]-ny*thick,P[k2][2]-nz*thick],[-nx,-ny,-nz],col);
   this.quad(b2,b2+3,b2+2,b2+1);
+};
+/* capped cylinder along a principal axis; colFn(cos,sin,side) for tread patterns */
+Mesh.prototype.cyl=function(cx,cy,cz,r,len,axis,col,seg,colFn){
+  seg=seg||18;
+  function mp(u,v,w){return axis==='x'?[cx+v,cy+u,cz+w]:(axis==='y'?[cx+u,cy+v,cz+w]:[cx+u,cy+w,cz+v]);}
+  function mn(u,v,w){return axis==='x'?[v,u,w]:(axis==='y'?[u,v,w]:[u,w,v]);}
+  var h=len/2,base=this.n,i,a,c,s,j;
+  for(i=0;i<=seg;i++){
+    a=2*Math.PI*i/seg;c=Math.cos(a);s=Math.sin(a);
+    this.vert(mp(c*r,-h,s*r),mn(c,0,s),colFn?colFn(c,s,-1):col);
+    this.vert(mp(c*r,h,s*r),mn(c,0,s),colFn?colFn(c,s,1):col);
+  }
+  for(i=0;i<seg;i++){var b=base+i*2;this.quad(b,b+1,b+3,b+2);}
+  for(var e=-1;e<=1;e+=2){
+    var b0=this.n,nc=mn(0,e,0);
+    this.vert(mp(0,e*h,0),nc,colFn?colFn(0,0,e):col);
+    for(j=0;j<=seg;j++){a=2*Math.PI*j/seg;this.vert(mp(Math.cos(a)*r,e*h,Math.sin(a)*r),nc,colFn?colFn(Math.cos(a),Math.sin(a),e):col);}
+    for(j=0;j<seg;j++){if(e>0)this.tri(b0,b0+1+j,b0+2+j);else this.tri(b0,b0+2+j,b0+1+j);}
+  }
 };
 
 /* ---------- build the pelican ---------- */
@@ -348,6 +390,304 @@ function buildSea(){
   return M;
 }
 
+/* ---------- 装置常量（车厢局部坐标，+x 为上坡方向） ---------- */
+var TH=24*Math.PI/180, ST=Math.sin(TH), CT=Math.cos(TH);
+var R0=[-1.30,1.05,0], RL=4.2, RW=0.70, R1Y=R0[1]+RL*ST;
+var BALL_R=0.17, LANE_Z=0.40, PEL_Z=-0.35, PEL_S=0.70;
+var WHEEL_R=0.45, AX=[-2.0,2.2], WZ=0.98, AXLE_Y=0.57, DECK_TOP=0.80;
+var PIV=[-2.10,3.60,0], PEND_L=1.40, PHI_MAX=0.70;
+var SP_BIG=0.42, SP_SMALL=0.14, CH_Z=1.12, RATIO=SP_BIG/SP_SMALL;
+var S_MIN=1.55, S_MAX=RL-0.27;
+var TANK={x0:-2.75,x1:-1.55,y0:0.80,y1:1.80,z0:-0.55,z1:0.55};
+function rampPt(s,z,off){return [R0[0]+s*CT-off*ST, R0[1]+s*ST+off*CT, z];}
+
+/* 固定在车厢上的机架：底板、轮轴、斜面、鱼缸、摆锤门架、表盘、导轨 */
+function buildFrame(){
+  var M=new Mesh();
+  var WOOD=[0.46,0.35,0.25], STEEL=[0.52,0.56,0.60], DK=[0.22,0.25,0.29], RED=[0.78,0.26,0.20];
+  var GLASS=[0.55,0.78,0.86], WATER=[0.16,0.42,0.58], WAT2=[0.30,0.62,0.76];
+  var i,j,s;
+  M.box(0.15,0.73,0, 6.3,0.14,1.6, WOOD);
+  for(i=0;i<2;i++){
+    M.cyl(AX[i],AXLE_Y,0, 0.05,2.36,'z',STEEL,10);
+    M.box(AX[i],0.64,0.86, 0.18,0.20,0.10, DK);
+    M.box(AX[i],0.64,-0.86, 0.18,0.20,0.10, DK);
+  }
+  M.plate(rampPt(0,-RW,0),rampPt(RL,-RW,0),rampPt(RL,RW,0),rampPt(0,RW,0), [0.60,0.52,0.40],0.02);
+  for(s=-1;s<=1;s+=2){
+    M.plate(rampPt(0,RW*s,0),rampPt(RL,RW*s,0),rampPt(RL,RW*s,0.14),rampPt(0,RW*s,0.14),RED,0.018);
+  }
+  M.plate(rampPt(1.36,0.15,0),rampPt(1.36,RW,0),rampPt(1.36,RW,0.30),rampPt(1.36,0.15,0.30),DK,0.02);
+  M.box(R0[0]+0.12,0.92,0, 0.30,0.26,1.30, WOOD);
+  var mid=rampPt(RL*0.5,0,0), topx=R0[0]+RL*CT-0.12;
+  for(s=-1;s<=1;s+=2){
+    M.box(mid[0],(DECK_TOP+mid[1])/2,0.55*s, 0.10,mid[1]-DECK_TOP,0.10, WOOD);
+    M.box(topx,(DECK_TOP+R1Y-0.12)/2,0.55*s, 0.12,R1Y-0.12-DECK_TOP,0.12, WOOD);
+  }
+  /* 鱼缸：底板与后壁为水体，正面敞口便于看鱼 */
+  var T=TANK, tw=T.x1-T.x0, th=T.y1-T.y0, td=T.z1-T.z0;
+  var tcx=(T.x0+T.x1)/2, tcy=(T.y0+T.y1)/2, tcz=(T.z0+T.z1)/2;
+  M.box(tcx,T.y0+0.03,tcz, tw,0.04,td, WATER);
+  M.box(tcx,tcy,T.z0-0.01, tw,th,0.02, WATER);
+  M.box(tcx,T.y0+th*0.80,tcz, tw-0.05,0.02,td-0.05, WAT2);
+  for(i=0;i<2;i++)for(j=0;j<2;j++){
+    M.box(i?T.x1:T.x0, tcy, j?T.z1:T.z0, 0.05,th,0.05, GLASS);
+    M.box(i?T.x1:T.x0, j?T.y1:T.y0, tcz, 0.05,0.05,td, GLASS);
+    M.box(tcx, i?T.y1:T.y0, j?T.z1:T.z0, tw,0.05,0.05, GLASS);
+  }
+  /* 摆锤门架 */
+  for(s=-1;s<=1;s+=2) M.box(PIV[0],(DECK_TOP+3.75)/2,0.78*s, 0.12,3.75-DECK_TOP,0.12, WOOD);
+  M.box(PIV[0],PIV[1],0, 0.14,0.14,2.5, WOOD);
+  M.cyl(PIV[0],PIV[1],0, 0.045,2.56,'z',STEEL,10);
+  /* 能量表盘 */
+  M.box(PIV[0],3.86,0, 0.08,0.40,0.08, STEEL);
+  M.cyl(PIV[0],4.30,0, 0.44,0.07,'z',[0.93,0.90,0.82],28);
+  for(i=0;i<=6;i++){
+    var ga=(210-i*40)*Math.PI/180;
+    M.box(PIV[0]+0.35*Math.cos(ga),4.30+0.35*Math.sin(ga),0.045, 0.05,0.05,0.02,
+          i<2?[0.80,0.25,0.20]:(i<5?[0.85,0.68,0.20]:[0.25,0.65,0.35]));
+  }
+  M.cyl(PIV[0],4.30,0.05, 0.05,0.05,'z',DK,10);
+  /* 连杆导轨支架 */
+  M.box(1.25,2.15,-0.90, 0.07,2.70,0.07, STEEL);
+  M.box(-0.55,2.15,-0.90, 0.07,2.70,0.07, STEEL);
+  M.box(1.25,3.20,-0.90, 0.16,0.10,0.16, DK);
+  M.box(-0.55,3.42,-0.90, 0.16,0.10,0.16, DK);
+  return M;
+}
+/* 连杆：坡顶挡板 -> 长连杆 -> 摆锤轴曲柄 */
+function buildRod(){
+  var M=new Mesh(), STEEL=[0.62,0.66,0.70];
+  M.tube([[2.45,3.05,-0.90],[-1.55,3.55,-0.90]],[0.035,0.035],STEEL,8);
+  M.tube([[-1.55,3.55,-0.90],[PIV[0],PIV[1],-0.90]],[0.03,0.03],STEEL,8);
+  return M;
+}
+function buildStopper(){
+  var M=new Mesh(), RED=[0.80,0.28,0.22], STEEL=[0.62,0.66,0.70];
+  M.plate(rampPt(RL-0.06,-RW,0),rampPt(RL-0.06,RW,0),rampPt(RL-0.06,RW,0.34),rampPt(RL-0.06,-RW,0.34),RED,0.02);
+  M.tube([rampPt(RL-0.06,-RW,0.34),[2.45,3.05,-0.90]],[0.03,0.03],STEEL,8);
+  return M;
+}
+/* 铁轨（世界坐标，不随车厢移动） */
+function buildTrack(){
+  var M=new Mesh(), ST2=[0.42,0.44,0.47], SL=[0.36,0.28,0.20];
+  for(var s=-1;s<=1;s+=2) M.box(0.15,0.06,WZ*s, 10.4,0.12,0.16, ST2);
+  for(var i=0;i<14;i++) M.box(-5.0+i*0.8,0.03,0, 0.24,0.06,2.5, SL);
+  return M;
+}
+
+/* 滚轮：胎面 + 轮毂 + 辐条，转动清晰可见 */
+function buildWheel(){
+  var M=new Mesh(), DK=[0.16,0.17,0.19], HUB=[0.70,0.72,0.75], SP=[0.86,0.74,0.40];
+  M.cyl(0,0,0, WHEEL_R,0.14,'z',DK,24,function(c,s,e){
+    var k=Math.floor((Math.atan2(s,c)+Math.PI)/(Math.PI/4))%2;
+    return k?[0.20,0.21,0.24]:[0.32,0.34,0.38];
+  });
+  M.cyl(0,0,0, WHEEL_R*0.72,0.16,'z',[0.42,0.44,0.48],20);
+  M.cyl(0,0,0, 0.09,0.20,'z',HUB,12);
+  for(var i=0;i<6;i++){
+    var a=2*Math.PI*i/6, c=Math.cos(a), s=Math.sin(a);
+    M.tube([[0.08*c,0.08*s,0.09],[0.33*c,0.33*s,0.09]],[0.028,0.022],SP,6);
+    M.tube([[0.08*c,0.08*s,-0.09],[0.33*c,0.33*s,-0.09]],[0.028,0.022],SP,6);
+  }
+  return M;
+}
+/* 链轮（单位半径，靠缩放区分大小链轮） */
+function buildSprocket(){
+  var M=new Mesh(), C=[0.55,0.58,0.62];
+  M.cyl(0,0,0, 1.0,0.10,'z',C,20,function(c,s,e){
+    var k=Math.floor((Math.atan2(s,c)+Math.PI)/(Math.PI/6))%2;
+    return k?[0.46,0.49,0.54]:[0.68,0.70,0.74];
+  });
+  M.cyl(0,0,0, 0.30,0.14,'z',[0.30,0.32,0.36],12);
+  for(var i=0;i<12;i++){
+    var a=2*Math.PI*i/12, c=Math.cos(a), s=Math.sin(a);
+    M.tube([[0.94*c,0.94*s,0],[1.13*c,1.13*s,0]],[0.07,0.03],C,6);
+  }
+  return M;
+}
+/* 小球：带白色环带，滚动可见 */
+function buildBall(){
+  var M=new Mesh();
+  M.sphere(0,0,0, BALL_R,BALL_R,BALL_R,[0.9,0.3,0.2],18,12,function(nx,ny,nz){
+    return Math.abs(ny)<0.24?[0.98,0.95,0.88]:[0.86,0.24,0.18];
+  });
+  return M;
+}
+/* 摆锤：支点在原点，向下悬挂 */
+function buildPend(){
+  var M=new Mesh(), STEEL=[0.60,0.64,0.68], BR=[0.80,0.60,0.25];
+  M.tube([[0,0,0],[0,-PEND_L,0]],[0.03,0.03],STEEL,8);
+  M.cyl(0,-PEND_L,0, 0.20,0.14,'z',BR,18,function(c,s,e){
+    var k=Math.floor((Math.atan2(s,c)+Math.PI)/(Math.PI/4))%2;
+    return k?[0.85,0.66,0.28]:[0.62,0.46,0.18];
+  });
+  return M;
+}
+/* 鱼：朝 +x 游 */
+function buildFish(){
+  var M=new Mesh(), C=[0.95,0.62,0.22], C2=[0.98,0.82,0.45];
+  M.sphere(0,0,0, 0.11,0.05,0.035, C, 12,8, function(nx,ny,nz){
+    var k=Math.max(0,Math.min(1,(ny+0.3)/0.9));
+    return [C[0]*(1-k)+C2[0]*k, C[1]*(1-k)+C2[1]*k, C[2]*(1-k)+C2[2]*k];
+  });
+  M.plate([-0.09,0,0],[-0.19,0.06,0],[-0.17,0,0],[-0.19,-0.06,0],[0.90,0.50,0.18],0.006);
+  M.sphere(0.07,0.012,0.03, 0.012,0.012,0.008,[0.05,0.05,0.06],6,4);
+  M.sphere(0.07,0.012,-0.03, 0.012,0.012,0.008,[0.05,0.05,0.06],6,4);
+  return M;
+}
+function buildNeedle(){
+  var M=new Mesh();
+  M.tube([[-0.07,0,0],[0.33,0,0]],[0.024,0.008],[0.85,0.18,0.14],6);
+  return M;
+}
+/* 链条路径：大链轮（摆锤轴）-> 小链轮（轮轴）的开口链环，按弧长取点 */
+var chainPath=(function(){
+  var c1=[PIV[0],PIV[1]], r1=SP_BIG+0.05, c2=[AX[0],AXLE_Y], r2=SP_SMALL+0.04;
+  var d=Math.hypot(c2[0]-c1[0],c2[1]-c1[1]), al=Math.atan2(c2[1]-c1[1],c2[0]-c1[0]);
+  var be=Math.acos((r1-r2)/d), pts=[], cum=[0], i, a;
+  function push(p){
+    if(pts.length){var q=pts[pts.length-1];cum.push(cum[cum.length-1]+Math.hypot(p[0]-q[0],p[1]-q[1]));}
+    pts.push(p);
+  }
+  for(i=0;i<=12;i++){a=al-be+2*be*i/12;push([c2[0]+r2*Math.cos(a),c2[1]+r2*Math.sin(a)]);}
+  for(i=0;i<=24;i++){a=al+be+(2*Math.PI-2*be)*i/24;push([c1[0]+r1*Math.cos(a),c1[1]+r1*Math.sin(a)]);}
+  push(pts[0]);
+  var total=cum[cum.length-1];
+  return {total:total, at:function(u){
+    u=((u%total)+total)%total;
+    var lo=0,hi=cum.length-1;
+    while(hi-lo>1){var mid=(lo+hi)>>1;if(cum[mid]<=u)lo=mid;else hi=mid;}
+    var t=(u-cum[lo])/Math.max(1e-6,cum[hi]-cum[lo]), p=pts[lo], q=pts[hi];
+    return [p[0]+(q[0]-p[0])*t, p[1]+(q[1]-p[1])*t, Math.atan2(q[1]-p[1],q[0]-p[0])];
+  }};
+})();
+
+/* ---------- 装置状态与物理 ---------- */
+var S={ballS:1.90,ballV:0,phi:0.55,phiV:0,cartX:0,E:0,peck:0,peckCd:0,peckShow:0,pelS:0.15,pelV:0,
+       yaw:0,walk:0,state:'站立',drag:false,dragV:0,lastS:0,lastT:0,stopPulse:0,fishA:[0,2.1,4.2],t:0};
+var PEND_W=Math.sqrt(9.8/PEND_L), PEND_C=0.50, G_ROLL=9.8*ST*0.7, N_FISH=3;
+/* 给摆锤加能量：沿当前运动方向，并限制摆幅不超过表盘量程 */
+function addPend(dv){
+  var sgn=S.phiV<0?-1:1;
+  S.phiV+=sgn*dv;
+  var lim=PHI_MAX*1.15, A=Math.hypot(S.phi,S.phiV/PEND_W);
+  if(A>lim){
+    var k=Math.sqrt(Math.max(0,lim*lim-S.phi*S.phi))*PEND_W;
+    S.phiV=sgn*Math.min(Math.abs(S.phiV),k);
+  }
+}
+function step(dt){
+  S.t+=dt;
+  if(!S.drag){
+    S.ballV+=(-G_ROLL-0.25*S.ballV)*dt;
+    S.ballS+=S.ballV*dt;
+    if(S.ballS<S_MIN){S.ballS=S_MIN;if(S.ballV<0)S.ballV=-S.ballV*0.35;}
+    if(S.ballS>S_MAX){
+      S.ballS=S_MAX;
+      if(S.ballV>0){var vi=S.ballV;S.ballV=-S.ballV*0.4;addPend(Math.min(0.6,vi*0.3));S.stopPulse=1;}
+    }
+  }
+  S.phiV+=(-(9.8/PEND_L)*Math.sin(S.phi)-PEND_C*S.phiV)*dt;
+  S.phi+=S.phiV*dt;
+  if(S.phi>1.1){S.phi=1.1;S.phiV=-Math.abs(S.phiV)*0.5;}
+  if(S.phi<-1.1){S.phi=-1.1;S.phiV=Math.abs(S.phiV)*0.5;}
+  S.E=100*Math.min(1,Math.hypot(S.phi,S.phiV/PEND_W)/PHI_MAX);
+  S.cartX=-S.phi*RATIO*WHEEL_R;
+  S.stopPulse=Math.max(0,S.stopPulse-dt*4);
+  for(var f=0;f<N_FISH;f++)S.fishA[f]+=dt*(0.7+2.4*S.E/100);
+  /* 鹈鹕：站在斜面上跟着小球走，进入喙尖范围就啄球 */
+  var foot=rampPt(S.pelS,PEL_Z,0.02), ball=rampPt(S.ballS,LANE_Z,BALL_R+0.02);
+  var dh=Math.hypot(ball[0]-foot[0],ball[2]-foot[2]), dist=Math.hypot(dh,ball[1]-foot[1]);
+  S.peckCd=Math.max(0,S.peckCd-dt);
+  S.peckShow=Math.max(0,S.peckShow-dt);
+  S.peck=Math.max(0,S.peck-dt*3.2);
+  var tgt=Math.max(0.12,Math.min(1.3,S.ballS-1.75));
+  if(S.drag){S.state='盯着小球';S.pelV=0;}
+  else if(S.E<2.5){S.state='打盹';S.pelV=0;}
+  else if(Math.abs(tgt-S.pelS)>0.12){
+    S.pelV=Math.max(-1.0,Math.min(1.0,(tgt-S.pelS)*3));
+    S.pelS+=S.pelV*dt;
+    S.state=S.pelV>0.05?'上坡行走':(S.pelV<-0.05?'下坡退步':'站立');
+  }else{
+    S.pelV=0;
+    if(dist>1.45&&dist<2.3&&S.peckCd<=0&&Math.abs(S.ballV)<1.5){S.peck=1;S.peckCd=0.85;S.ballV=5.0;S.peckShow=0.6;}
+    S.state=S.peckShow>0?'啄球':'站立';
+  }
+  S.walk+=Math.abs(S.pelV)*dt*7;
+}
+function kick(){addPend(1.1);}
+function throwBall(){S.drag=false;S.ballV=5.2;}
+function reset(){S.ballS=1.90;S.ballV=0;S.phi=0.55;S.phiV=0;S.pelS=0.15;S.peckCd=0;S.drag=false;}
+
+/* 屏幕射线与斜面（过球心高度）求交，用于拖拽小球 */
+function unproj(nx,ny,nz){
+  var m=INV,w=m[3]*nx+m[7]*ny+m[11]*nz+m[15];
+  return [(m[0]*nx+m[4]*ny+m[8]*nz+m[12])/w,(m[1]*nx+m[5]*ny+m[9]*nz+m[13])/w,(m[2]*nx+m[6]*ny+m[10]*nz+m[14])/w];
+}
+function pickS(px,py){
+  var r=canvas.getBoundingClientRect();
+  var nx=(px-r.left)/Math.max(1,r.width)*2-1, ny=1-(py-r.top)/Math.max(1,r.height)*2;
+  var a=unproj(nx,ny,-1), b=unproj(nx,ny,1);
+  var q=rampPt(0,0,BALL_R+0.02), p0x=q[0]+S.cartX, p0y=q[1];
+  var dn=-ST*(b[0]-a[0])+CT*(b[1]-a[1]);
+  if(Math.abs(dn)<1e-6)return null;
+  var t=(-ST*(p0x-a[0])+CT*(p0y-a[1]))/dn;
+  if(t<0)return null;
+  var x=a[0]+(b[0]-a[0])*t, y=a[1]+(b[1]-a[1])*t, z=a[2]+(b[2]-a[2])*t;
+  return {s:(x-p0x)*CT+(y-p0y)*ST, x:x, y:y, z:z};
+}
+canvas.addEventListener('pointerdown',function(e){
+  var p=pickS(e.clientX,e.clientY); if(!p)return;
+  var b=rampPt(S.ballS,LANE_Z,BALL_R+0.02);
+  if(Math.hypot(p.x-(b[0]+S.cartX),p.y-b[1],p.z-b[2])<0.55){
+    S.drag=true;S.dragV=0;S.lastS=S.ballS;S.lastT=performance.now();
+    try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+  }
+});
+canvas.addEventListener('pointermove',function(e){
+  if(!S.drag)return;
+  var p=pickS(e.clientX,e.clientY); if(!p)return;
+  var ns=Math.max(S_MIN,Math.min(S_MAX,p.s)), now=performance.now();
+  var dt=Math.max(0.004,(now-S.lastT)/1000);
+  S.dragV=Math.max(-6,Math.min(6,(ns-S.lastS)/dt));
+  S.ballS=ns;S.ballV=0;S.lastS=ns;S.lastT=now;
+});
+function endDrag(){
+  if(!S.drag)return;
+  S.drag=false;
+  S.ballV=(performance.now()-S.lastT>120)?0:S.dragV;
+}
+canvas.addEventListener('pointerup',endDrag);
+canvas.addEventListener('pointercancel',endDrag);
+window.addEventListener('keydown',function(e){
+  var k=e.key;
+  if(k===' '||k==='Spacebar'){kick();e.preventDefault();}
+  else if(k==='b'||k==='B'){throwBall();}
+  else if(k==='r'||k==='R'){reset();}
+  else if(k==='ArrowUp'||k==='ArrowRight'){S.ballV=Math.min(6,S.ballV+1.2);}
+  else if(k==='ArrowDown'||k==='ArrowLeft'){S.ballV=Math.max(-6,S.ballV-1.2);}
+});
+function bindBtn(id,fn){
+  var el=document.getElementById(id);
+  if(el)el.addEventListener('click',function(){fn();el.blur();});
+}
+bindBtn('bKick',kick);bindBtn('bThrow',throwBall);bindBtn('bReset',reset);
+var EL={p:document.getElementById('stP'),e:document.getElementById('stE'),bar:document.getElementById('barIn'),
+        pe:document.getElementById('stPe'),w:document.getElementById('stW'),c:document.getElementById('stC'),
+        b:document.getElementById('stB'),f:document.getElementById('stF'),r:document.getElementById('stR')};
+function hudUpd(){
+  EL.p.textContent=S.state;
+  EL.e.textContent=S.E.toFixed(0)+'%';
+  EL.bar.style.width=S.E.toFixed(1)+'%';
+  EL.pe.textContent=(S.phi*180/Math.PI).toFixed(0)+'°';
+  EL.w.textContent=Math.abs(S.phiV*RATIO*60/(2*Math.PI)).toFixed(0);
+  EL.c.textContent=Math.abs(S.phiV)>0.05?'传动中':'静止';
+  EL.b.textContent=S.ballS.toFixed(2)+' / '+RL.toFixed(1)+' 米';
+  EL.f.textContent=N_FISH+' 条鱼 · 游速 '+(0.7+2.4*S.E/100).toFixed(1);
+  EL.r.textContent=(TH*180/Math.PI).toFixed(0)+'° · 长 '+RL.toFixed(1)+' 米';
+}
+
 /* ---------- GL programs ---------- */
 var VS_MAIN=`#version 300 es
 precision highp float;
@@ -400,11 +740,6 @@ void main(){
     vec3 col=mix(base,refl,fres);
     float spec=pow(max(dot(R,normalize(uLightDir)),0.0),120.0);
     col+=uLightCol*spec*1.5;
-    // foam ring near rock
-    float d=length(vW.xz*vec2(0.72,0.9));
-    float foam=smoothstep(1.55,1.15,d)*smoothstep(0.9,1.25,d);
-    foam*=0.55+0.45*sin(d*22.0-uTime*2.0+sin(p.x*3.0)*1.5);
-    col=mix(col,vec3(0.92,0.96,0.98),clamp(foam,0.0,1.0)*0.75);
     // distance fog
     float fd=length(vW-uEye);
     col=mix(col,vec3(0.66,0.76,0.86),smoothstep(10.0,26.0,fd));
@@ -421,13 +756,6 @@ void main(){
   col+=uLightCol*spec*(uMode==1?0.35:0.12);
   float rim=pow(1.0-max(dot(N,V),0.0),3.0);
   col+=vec3(0.55,0.62,0.70)*rim*0.25;
-  // soft contact shadow under bird
-  float sh=1.0;
-  if(uMode==1){
-    float d=length(vW.xz*vec2(0.7,0.9));
-    sh=mix(0.55,1.0,smoothstep(0.5,1.6,d));
-  }
-  col*=sh;
   float fd2=length(vW-uEye);
   col=mix(col,vec3(0.66,0.76,0.86),smoothstep(12.0,26.0,fd2));
   o=vec4(pow(max(col,0.0),vec3(0.92)),1.0);
@@ -506,11 +834,16 @@ function upload(M){
 }
 
 var pelican=upload(buildPelican());
-var rock=upload(buildRock());
 var sea=upload(buildSea());
 var gull=upload(buildGull());
-var triTotal=pelican.tris+rock.tris+sea.tris+gull.tris;
-hud.textContent='案例09 · WebGL2 · 鹈鹕测试 · 1 pelican · '+triTotal+' tris';
+var trackM=upload(buildTrack()), frameM=upload(buildFrame()), wheelM=upload(buildWheel());
+var sprM=upload(buildSprocket()), ballM=upload(buildBall()), pendM=upload(buildPend());
+var fishM=upload(buildFish()), needleM=upload(buildNeedle()), rodM=upload(buildRod()), stopM=upload(buildStopper());
+var linkM=(function(){var M=new Mesh();M.box(0,0,0,0.11,0.05,0.07,[0.30,0.32,0.36]);return upload(M);})();
+var N_LINK=Math.round(chainPath.total/0.13);
+var triTotal=pelican.tris+sea.tris+gull.tris+trackM.tris+frameM.tris+wheelM.tris*4+sprM.tris*2+
+             ballM.tris+pendM.tris+fishM.tris*N_FISH+needleM.tris+rodM.tris+stopM.tris+linkM.tris*N_LINK;
+hud.textContent='拖拽小球 · 空格启动摆锤 · B 抛球上坡 · R 重置 · ←→ 推球 · 共 '+triTotal+' 三角面';
 
 /* ---------- render loop with adaptive resolution ---------- */
 var VP=m4(), P=m4(), V=m4(), M4=m4(), T=m4(), R=m4(), INV=m4();
@@ -542,15 +875,27 @@ function resize(){
   var h=Math.max(2,Math.floor(canvas.clientHeight*dpr*scale));
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
 }
+var tmpM=m4(), t2M=m4();
+function drawMesh(mesh,x,y,z,ry,rz,sc,nocart){
+  trans(T,x+(nocart?0:S.cartX),y,z);
+  rotY(R,ry||0);rotZ(t2M,rz||0);
+  mul(M4,T,R);mul(M4,M4,t2M);
+  if(sc!==undefined&&sc!==1){scl(t2M,sc,sc,sc);mul(M4,M4,t2M);}
+  gl.uniformMatrix4fv(uMain.uModel,false,M4);
+  gl.bindVertexArray(mesh.vao);
+  gl.drawElements(gl.TRIANGLES,mesh.count,mesh.type,0);
+}
 function draw(now){
   var t=(now-start)/1000;
+  var sdt=Math.min(0.05,Math.max(0.001,(now-lastT)/1000));
+  step(sdt);
   resize();
   gl.viewport(0,0,canvas.width,canvas.height);
   var asp=canvas.width/Math.max(1,canvas.height);
-  var orbit=0.55+0.35*Math.sin(t*0.18);
-  var er=5.4, eh=1.15+0.35*Math.sin(t*0.11);
+  var orbit=1.22+0.42*Math.sin(t*0.13);
+  var er=9.8, eh=2.5+0.5*Math.sin(t*0.11);
   var eye=[Math.cos(orbit)*er, eh, Math.sin(orbit)*er];
-  var ctr=[0.1,0.25,0];
+  var ctr=[0.2+S.cartX*0.5, 2.1, 0];
   persp(P,0.72,asp,0.1,80);
   lookAt(V,eye,ctr,[0,1,0]);
   mul(VP,P,V);
@@ -576,34 +921,68 @@ function draw(now){
   gl.uniform3fv(uMain.uAmbGnd,[0.26,0.24,0.22]);
   gl.uniform1f(uMain.uTime,t);
 
-  // sea
+  // 海面
   gl.uniform1i(uMain.uMode,2);
   trans(M4,0,0,0);gl.uniformMatrix4fv(uMain.uModel,false,M4);
   gl.bindVertexArray(sea.vao);gl.drawElements(gl.TRIANGLES,sea.count,sea.type,0);
-  // rock
   gl.uniform1i(uMain.uMode,1);
-  trans(M4,0,-0.20,0);gl.uniformMatrix4fv(uMain.uModel,false,M4);
-  gl.bindVertexArray(rock.vao);gl.drawElements(gl.TRIANGLES,rock.count,rock.type,0);
-  // pelican
-  var bob=Math.sin(t*0.9)*0.012;
-  var yaw=0.25*Math.sin(t*0.23);
-  trans(T,0.05,0.42+bob,0);rotY(R,yaw);
-  mul(M4,T,R);
+  // 铁轨（固定在世界坐标）
+  drawMesh(trackM,0,0,0,0,0,1,true);
+  // 车厢机架：底板、斜面、鱼缸、门架、表盘
+  drawMesh(frameM,0,0,0);
+  // 四个滚轮：与摆锤通过链条同步转动
+  for(var i=0;i<2;i++)for(var s=-1;s<=1;s+=2)drawMesh(wheelM,AX[i],AXLE_Y,WZ*s,0,S.phi*RATIO);
+  // 大小链轮与链条
+  drawMesh(sprM,PIV[0],PIV[1],CH_Z,0,S.phi,SP_BIG);
+  drawMesh(sprM,AX[0],AXLE_Y,CH_Z,0,S.phi*RATIO,SP_SMALL);
+  var off=S.phi*SP_BIG, sp=chainPath.total/N_LINK;
+  for(var k=0;k<N_LINK;k++){
+    var cp=chainPath.at(k*sp+off);
+    drawMesh(linkM,cp[0],cp[1],CH_Z,0,cp[2]);
+  }
+  // 摆锤
+  drawMesh(pendM,PIV[0],PIV[1],0,0,S.phi);
+  // 连杆与坡顶挡板（受击时滑动）
+  drawMesh(rodM,-0.16*0.992*S.stopPulse,0.16*0.124*S.stopPulse,0);
+  drawMesh(stopM,-0.10*S.stopPulse*CT,-0.10*S.stopPulse*ST,0);
+  // 小球（纯滚动）
+  var bc=rampPt(S.ballS,LANE_Z,BALL_R+0.02);
+  drawMesh(ballM,bc[0],bc[1],bc[2],0,-S.ballS/BALL_R);
+  // 鱼缸里的鱼
+  var TK=TANK, tcx=(TK.x0+TK.x1)/2, tcy=(TK.y0+TK.y1)/2, tcz=(TK.z0+TK.z1)/2;
+  for(var f=0;f<N_FISH;f++){
+    var fa=S.fishA[f], fr=0.30+0.06*f;
+    var fx=tcx+Math.cos(fa)*fr*1.15, fy=tcy+0.05+0.20*Math.sin(fa*1.7+f), fz=tcz+Math.sin(fa)*fr*0.85;
+    drawMesh(fishM,fx,fy,fz,Math.atan2(-Math.cos(fa)*0.85,-Math.sin(fa)*1.15),0.15*Math.sin(fa*3+f),0.9+0.15*f);
+  }
+  // 能量指针
+  drawMesh(needleM,PIV[0],4.30,0.09,0,(210-S.E*2.4)*Math.PI/180);
+  // 鹈鹕：站在斜面上，喙尖对准小球
+  var foot=rampPt(S.pelS,PEL_Z,0.02);
+  var ddx=bc[0]-foot[0], ddy=bc[1]-foot[1], ddz=bc[2]-foot[2];
+  var yawT=Math.atan2(-ddz,ddx), aimP=Math.atan2(ddy,Math.hypot(ddx,ddz))-0.876, restP=-0.10;
+  S.yaw+=(yawT-S.yaw)*Math.min(1,sdt*6);
+  var pitch=restP+(Math.max(-0.75,Math.min(aimP,restP))-restP)*S.peck;
+  var bob=Math.abs(Math.sin(S.walk))*0.035*(S.pelV!==0?1:0);
+  trans(T,foot[0]+S.cartX,foot[1]+bob,foot[2]);rotY(R,S.yaw);rotZ(t2M,pitch);
+  mul(M4,T,R);mul(M4,M4,t2M);
+  scl(t2M,PEL_S,PEL_S,PEL_S);mul(M4,M4,t2M);
+  trans(t2M,0,0.92,0);mul(M4,M4,t2M);
   gl.uniformMatrix4fv(uMain.uModel,false,M4);
   gl.bindVertexArray(pelican.vao);gl.drawElements(gl.TRIANGLES,pelican.count,pelican.type,0);
-  // gulls circling far away
-  gl.uniform1i(uMain.uMode,1);
+  // 海鸥
   gl.bindVertexArray(gull.vao);
   for(var gi=0;gi<4;gi++){
-    var ga=t*0.22+gi*1.7, gr=7.5+gi*1.6, gh=3.0+gi*0.55;
+    var ga=t*0.22+gi*1.7, gr=9.5+gi*1.6, gh=4.6+gi*0.55;
     var gx=Math.cos(ga)*gr, gz=Math.sin(ga)*gr;
     var flap=0.75+0.35*Math.sin(t*3.0+gi*2.1);
     trans(T,gx,gh,gz);rotY(R,-ga);scl(M4,1,flap,1);
-    var t2=m4();mul(t2,T,R);mul(M4,t2,M4);
+    var t3=m4();mul(t3,T,R);mul(M4,t3,M4);
     gl.uniformMatrix4fv(uMain.uModel,false,M4);
     gl.drawElements(gl.TRIANGLES,gull.count,gull.type,0);
   }
   gl.bindVertexArray(null);
+  if(frame%6===0)hudUpd();
 
   // adaptive resolution
   frame++;
