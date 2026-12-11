@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>深卤 · 茶叶蛋</title>
+<style>
+:root{--tea:#d0913f;--tea2:#8a4b1c;--cream:#f7efe1;--mute:#cdbb9d;--line:rgba(247,239,225,.16);--card:rgba(26,17,10,.66);--bg1:#3a2414;--bg2:#1a110a}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{background:#0d0805;color:var(--cream);font-family:"Songti SC","STSong","Noto Serif CJK SC","Source Han Serif SC","PingFang SC","Microsoft YaHei",serif;line-height:1.75;overflow-x:hidden}
+#bg{position:fixed;inset:0;z-index:0;background:radial-gradient(120% 90% at 72% 22%,var(--bg1) 0%,var(--bg2) 55%,#0d0805 100%)}
+#gl{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:1}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+.nav{position:fixed;z-index:6;top:0;left:0;right:0;display:flex;align-items:center;gap:clamp(8px,1.8vw,26px);padding:14px clamp(14px,4vw,56px);background:linear-gradient(#0d0805e6,#0d080500);backdrop-filter:blur(8px)}
+.brand{font-size:clamp(18px,2.2vw,24px);letter-spacing:.3em;font-weight:700;color:var(--tea);white-space:nowrap}
+.nav a.lk{font-size:clamp(12px,1.3vw,15px);letter-spacing:.18em;color:var(--mute);padding:6px 2px;border-bottom:2px solid transparent;transition:color .25s,border-color .25s;white-space:nowrap}
+.nav a.lk.on{color:var(--cream);border-color:var(--tea)}
+.nav .sp{flex:1}
+.bagbtn{font-size:clamp(12px,1.3vw,15px);letter-spacing:.1em;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:rgba(0,0,0,.3);white-space:nowrap}
+.bagbtn b{color:var(--tea);font-variant-numeric:tabular-nums}
+.sec{position:relative;z-index:2;min-height:230vh}
+.sec.hero{min-height:130vh}
+.sec.hero .stick{position:static;padding-top:15vh}
+.stick{position:sticky;top:13vh;padding:0 clamp(18px,6vw,96px);max-width:min(600px,94vw)}
+.eyebrow{font-size:clamp(12px,1.2vw,14px);letter-spacing:.42em;color:var(--tea);margin-bottom:.6em}
+h1{font-size:clamp(38px,8vw,100px);line-height:1.1;letter-spacing:.04em;font-weight:900}
+h2{font-size:clamp(26px,4.6vw,58px);line-height:1.2;letter-spacing:.05em;font-weight:800}
+.sub{font-size:clamp(15px,1.7vw,20px);color:var(--mute);margin-top:.9em;max-width:30em}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:1.3em}
+.card{padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--card);backdrop-filter:blur(6px)}
+.card h3{font-size:clamp(14px,1.5vw,17px);letter-spacing:.12em;color:var(--tea)}
+.card p{font-size:clamp(12px,1.2vw,14px);color:var(--mute)}
+.read{margin-top:1.2em;font-size:clamp(13px,1.4vw,16px);letter-spacing:.06em;padding:10px 14px;border-left:3px solid var(--tea);background:var(--card);border-radius:0 12px 12px 0;font-variant-numeric:tabular-nums}
+.read b{color:var(--tea);font-size:1.25em}
+.timer{font-size:clamp(40px,9vw,96px);font-weight:800;letter-spacing:.06em;font-variant-numeric:tabular-nums;line-height:1.1;margin-top:.25em}
+.btnrow{display:flex;flex-wrap:wrap;gap:10px;margin-top:1em}
+.btn{display:inline-block;padding:11px 18px;border-radius:999px;border:1px solid var(--line);background:rgba(0,0,0,.3);font-size:clamp(13px,1.4vw,16px);letter-spacing:.12em}
+.btn.pri{background:var(--tea);color:#20130a;border-color:var(--tea);font-weight:800}
+.btn.on{outline:2px solid var(--tea);outline-offset:2px}
+.buy{margin-top:1.1em;padding:16px;border:1px solid var(--line);border-radius:18px;background:var(--card);backdrop-filter:blur(8px);max-width:440px}
+.price{font-size:clamp(34px,6vw,64px);font-weight:900;color:var(--tea);line-height:1}
+.price small{font-size:.36em;color:var(--mute);font-weight:400;letter-spacing:.1em;margin-left:.3em}
+.opt{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px dashed var(--line);font-size:clamp(13px,1.4vw,16px)}
+.opt span i{font-style:normal;color:var(--mute);margin-left:.6em;font-variant-numeric:tabular-nums}
+.qty{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:999px}
+.qty button{width:30px;height:30px}
+.qty output{min-width:26px;text-align:center;font-variant-numeric:tabular-nums}
+.buy .btn.pri{width:100%;margin-top:14px}
+.hud{position:fixed;z-index:6;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;padding:10px clamp(14px,4vw,56px) calc(10px + env(safe-area-inset-bottom));background:linear-gradient(#0d080500,#0d0805f2);font-size:clamp(11px,1.1vw,13px);color:var(--mute);font-variant-numeric:tabular-nums}
+.hud .bar{flex:1 1 90px;height:3px;background:var(--line);border-radius:3px;overflow:hidden;min-width:60px}
+.hud .bar i{display:block;height:100%;width:0;background:var(--tea)}
+.hud b{color:var(--cream);font-weight:600}
+.bag{position:fixed;z-index:7;top:0;right:0;bottom:0;width:min(360px,90vw);padding:22px 20px;background:#1a110af2;border-left:1px solid var(--line);transform:translateX(104%);transition:transform .3s;display:flex;flex-direction:column;gap:12px}
+.bag.open{transform:none}
+.bag h3{font-size:20px;letter-spacing:.2em;color:var(--tea)}
+.bag ul{list-style:none;flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px}
+.bag li{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px;border-bottom:1px dashed var(--line);padding-bottom:6px}
+.bag li i{font-style:normal;color:var(--mute);font-variant-numeric:tabular-nums}
+.bag li button{color:var(--mute);padding:2px 6px}
+.bag .sum{display:flex;justify-content:space-between;align-items:baseline;font-size:16px}
+.bag .sum b{color:var(--tea);font-size:1.5em;font-variant-numeric:tabular-nums}
+.toast{position:fixed;z-index:8;left:50%;bottom:70px;transform:translate(-50%,20px);padding:10px 18px;border-radius:999px;background:var(--tea);color:#20130a;font-weight:700;opacity:0;transition:.3s;pointer-events:none;white-space:nowrap}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+.foot{position:relative;z-index:2;padding:56px clamp(18px,6vw,96px) 140px;color:var(--mute);font-size:13px}
+@media (max-width:760px){.stick{top:8vh;padding-top:6px;padding-bottom:26px;background:linear-gradient(#0d0805e6 62%,#0d080500)}.sec{min-height:210vh}.nav{flex-wrap:wrap;row-gap:4px}.nav a.lk{letter-spacing:.06em}.cards{margin-top:.9em}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}.toast,.bag{transition:none}}
+</style>
+</head>
+<body>
+<div id="bg"></div>
+<canvas id="gl" aria-label="茶叶蛋三维画面"></canvas>
+<nav class="nav" id="nav">
+<a class="brand" href="#hero">深卤</a>
+<a class="lk" href="#crack" data-s="crack">裂纹</a>
+<a class="lk" href="#shatter" data-s="shatter">碎壳</a>
+<a class="lk" href="#pot" data-s="pot">卤锅</a>
+<a class="lk" href="#buy" data-s="buy">购买</a>
+<span class="sp"></span>
+<button class="bagbtn" id="bagBtn" aria-expanded="false">购物袋 <b id="bagN">0</b> 件</button>
+</nav>
+<header class="sec hero" id="hero" data-name="序">
+<div class="stick">
+<p class="eyebrow">深卤 · 手工茶叶蛋</p>
+<h1>一枚茶叶蛋的<br>八小时</h1>
+<p class="sub">从敲裂到入味，每一步都摊开给你看。往下滚动，画面里的这枚蛋会跟着你一起走完。</p>
+<div class="btnrow"><a class="btn pri" href="#crack">开始滚动 ↓</a></div>
+</div>
+</header>
+<section class="sec" id="crack" data-name="裂纹">
+<div class="stick">
+<p class="eyebrow">第一步 · 敲裂</p>
+<h2>裂纹，是入味的入口</h2>
+<p class="sub">每一道裂纹都要刚刚好：太浅，卤味进不去；太深，蛋白会散。滚多少，裂纹就长多少。</p>
+<div class="cards"><div class="card"><h3>手工敲制</h3><p>逐枚轻敲，力度一致</p></div><div class="card"><h3>裂纹均匀</h3><p>茶色顺着裂纹渗进去</p></div><div class="card"><h3>不伤蛋白</h3><p>壳裂而膜不破</p></div></div>
+<p class="read">裂纹生长 <b id="rCrack">0</b> / <span id="rCrackAll">0</span> 段</p>
+</div>
+</section>
+<section class="sec" id="shatter" data-name="碎壳">
+<div class="stick">
+<p class="eyebrow">第二步 · 碎壳</p>
+<h2>四百多片碎壳，四层散开</h2>
+<p class="sub">蛋壳碎成四百多片，分四层向外散开、旋转、落下 —— 顶盖、上腰、下腰、底托，点「数一数」一层一层数给你看。</p>
+<p class="read">碎片 <b id="rShard">0</b> 片 · 四层 <span id="rLayers">0 / 0 / 0 / 0</span></p>
+<div class="btnrow"><button class="btn" id="countBtn">数一数</button></div>
+</div>
+</section>
+<section class="sec" id="pot" data-name="卤锅">
+<div class="stick">
+<p class="eyebrow">第三步 · 沉卤</p>
+<h2>切开卤锅，慢火八小时</h2>
+<p class="sub">老卤翻滚，气泡自锅底升起。时间从八小时开始，一秒一秒往下走。</p>
+<div class="timer" id="timer">08:00:00</div>
+<div class="btnrow"><button class="btn" id="speedBtn">加速 ×3600</button><button class="btn" id="resetBtn">重置计时</button></div>
+<p class="read">已走 <b id="rElapsed">00:00:00</b> · 气泡 <b id="rBub">0</b> 个</p>
+</div>
+</section>
+<section class="sec" id="buy" data-name="购买">
+<div class="stick">
+<p class="eyebrow">第四步 · 带走</p>
+<h2>「1.5 元起」，热乎带走</h2>
+<div class="buy">
+<div class="price">1.5 <small>元起 / 枚</small></div>
+<div class="opt" data-id="one"><span>单枚茶叶蛋<i>¥1.50</i></span><span class="qty"><button data-d="-1" aria-label="减少">−</button><output>1</output><button data-d="1" aria-label="增加">+</button></span></div>
+<div class="opt" data-id="six"><span>六枚装<i>¥8.00</i></span><span class="qty"><button data-d="-1" aria-label="减少">−</button><output>0</output><button data-d="1" aria-label="增加">+</button></span></div>
+<div class="opt" data-id="box"><span>礼盒十二枚<i>¥15.00</i></span><span class="qty"><button data-d="-1" aria-label="减少">−</button><output>0</output><button data-d="1" aria-label="增加">+</button></span></div>
+<button class="btn pri" id="addBtn">加入购物袋</button>
+</div>
+</div>
+</section>
+<aside class="bag" id="bag" aria-label="购物袋">
+<h3>购物袋</h3>
+<ul id="bagList"></ul>
+<div class="sum"><span>共 <span id="bagCnt">0</span> 件</span><b id="bagSum">¥0.00</b></div>
+<button class="btn" id="bagClose">收起</button>
+</aside>
+<div class="toast" id="toast" role="status"></div>
+<div class="hud" id="hud">
+<span>段落 <b id="hSec">序</b></span><span class="bar"><i id="hBar"></i></span><span>本段 <b id="hP">0%</b></span><span>总进度 <b id="hAll">0%</b></span>
+<span>裂纹 <b id="hCrack">0</b> 段</span><span>碎片 <b id="hShard">0</b> 片</span><span>计时 <b id="hTime">08:00:00</b></span><span>购物袋 <b id="hBag">0</b> 件 · <b id="hSum">¥0.00</b></span>
+</div>
+<footer class="foot">深卤茶叶蛋 · 本页全部画面由代码实时生成，未使用任何图片或外部素材。</footer>
+<script>
+"use strict";
+/* === 状态与滚动进度 === */
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a));return t*t*(3-2*t);};
+let _seed=20261211;const rnd=()=>(_seed=(_seed*1664525+1013904223)>>>0)/4294967296;
+const V={add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+cross:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],sc:(a,s)=>[a[0]*s,a[1]*s,a[2]*s],nm:a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];}};
+const IDS=["hero","crack","shatter","pot","buy"],SECS=IDS.map(id=>$("#"+id)),BGS=["#3a2414","#33200f","#2a1a12","#3b1a0c","#3d2612"];
+const S={sec:0,p:[0,0,0,0,0],a:[1,0,0,0,0],total:0,crack:0,crackAll:0,shards:0,layers:[0,0,0,0],counted:0,counting:false,bubbles:0,
+remain:28800,speed:1,running:false,done:false,bag:[],bagN:0,bagSum:0,time:0,px:1,gl:false,errors:[]};
+const fmt=s=>{s=Math.max(0,Math.ceil(s));return[Math.floor(s/3600),Math.floor(s%3600/60),s%60].map(v=>String(v).padStart(2,"0")).join(":");};
+const yuan=v=>"¥"+v.toFixed(2);
+function scrollState(){
+  const vh=innerHeight,y=scrollY,doc=document.documentElement.scrollHeight;let k=0;
+  SECS.forEach((el,i)=>{
+    const r=el.getBoundingClientRect(),below=i===SECS.length-1?Math.max(0,doc-y-r.bottom):0;
+    S.p[i]=clamp((vh*.6-r.top)/Math.max(1,r.height-vh*.6-below));
+    const nx=SECS[i+1],enter=i?clamp((vh-r.top)/(vh*.4)):1,leave=nx?clamp((vh-nx.getBoundingClientRect().top)/(vh*.4)):0;
+    S.a[i]=enter*(1-leave);if(r.top<=vh*.5)k=i;});
+  S.sec=k;S.total=clamp(y/Math.max(1,doc-vh));
+}
+/* === WebGL2 初始化与着色器（一）：蛋 / 裂纹 / 锅 / 卤汁 === */
+const cv=$("#gl");let gl=null;
+try{gl=cv.getContext("webgl2",{antialias:true,alpha:true,premultipliedAlpha:true});}catch(e){S.errors.push(String(e));}
+const VS_MESH=`#version 300 es
+in vec3 aP;in vec3 aN;in float aT;uniform mat4 uVP,uM;out vec3 vP,vN,vW;out float vT;
+void main(){vec4 w=uM*vec4(aP,1.);vW=w.xyz;vP=aP;vN=mat3(uM)*aN;vT=aT;gl_Position=uVP*w;}`;
+const FS_MESH=`#version 300 es
+precision highp float;in vec3 vP,vN,vW;in float vT;uniform int uK;uniform float uTime,uCrack,uA,uCut;uniform vec3 uEye,uC1,uC2;out vec4 o;
+float h(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}
+float n3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*n3(p);p*=2.03;a*=.5;}return s;}
+void main(){
+ if(vT>uCrack)discard;
+ if((uK==2||uK==4)&&vP.z>uCut)discard;
+ vec3 n=normalize(vN),v=normalize(uEye-vW);if(dot(n,v)<0.)n=-n;
+ vec3 l=normalize(vec3(.5,.8,.6));float dif=max(dot(n,l),0.),rim=pow(1.-max(dot(n,v),0.),3.),sp=pow(max(dot(n,normalize(l+v)),0.),48.);
+ vec3 c=uC1;
+ if(uK==0){float m=fbm(vP*3.2);c=mix(uC1,uC2,smoothstep(.4,.62,m))*(.8+.35*fbm(vP*7.+4.));}
+ else if(uK==5){float m=fbm(vP*2.3+9.);c=mix(vec3(.94,.88,.74),vec3(.5,.27,.1),smoothstep(.44,.66,m))*(.85+.25*fbm(vP*6.));}
+ else if(uK==2){float w=fbm(vec3(vP.xz*2.2,uTime*.35)),lf=smoothstep(.6,.7,fbm(vec3(vP.xz*5.,uTime*.06+3.)));c=mix(uC1,uC2,w);c=mix(c,vec3(.14,.2,.07),lf*.85);sp=pow(max(dot(n,normalize(l+v)),0.),90.)*1.6;}
+ else if(uK==3){float g=fbm(vec3(vP.xy*3.,uTime*.25));c=mix(uC1,uC2,g)*(.5+.5*smoothstep(0.,.9,vP.y));}
+ else if(uK==4){sp*=.9;}
+ c=c*(.22+.78*dif)+vec3(1.,.9,.75)*sp*.35+rim*vec3(.9,.6,.3)*.22;
+ if(vT>=0.)c=vec3(.2,.09,.03)*(.55+.6*dif);
+ o=vec4(c*uA,uA);}`;
+/* === 着色器（二）：碎壳 / 气泡，以及缓冲与矩阵工具 === */
+const VS_SHARD=`#version 300 es
+in vec3 aC,aT,aB,aL;in vec4 aR;uniform mat4 uVP,uM;uniform float uE;out vec3 vN,vW,vL;out float vLay;
+mat3 rot(vec3 a,float an){float c=cos(an),s=sin(an),t=1.-c;return mat3(t*a.x*a.x+c,t*a.x*a.y+s*a.z,t*a.x*a.z-s*a.y,t*a.x*a.y-s*a.z,t*a.y*a.y+c,t*a.y*a.z+s*a.x,t*a.x*a.z+s*a.y,t*a.y*a.z-s*a.x,t*a.z*a.z+c);}
+void main(){
+ float lay=aR.x,e=clamp(uE*(1.42-lay*.14)-aR.z*.3,0.,1.);e=e*e*(3.-2.*e);
+ vec3 ax=normalize(vec3(sin(aR.y*17.),cos(aR.y*29.),sin(aR.y*41.)));mat3 R=rot(ax,e*(2.+aR.w*5.));
+ vec3 c=aC*(1.+e*(.3+lay*.4))+vec3(0.,(1.5-lay)*e*.6,0.);
+ vec3 p=c+R*(aT*aL.x+aB*aL.y);
+ float f=max(0.,uE-aR.z*.7-.25);p.y-=f*f*2.4;
+ vec4 w=uM*vec4(p,1.);vW=w.xyz;vN=mat3(uM)*(R*aB);vL=aL;vLay=lay;gl_Position=uVP*w;}`;
+const FS_SHARD=`#version 300 es
+precision highp float;in vec3 vN,vW,vL;in float vLay;uniform vec3 uEye;uniform float uA,uHi;out vec4 o;
+void main(){
+ vec3 n=normalize(vN),v=normalize(uEye-vW);if(dot(n,v)<0.)n=-n;
+ vec3 l=normalize(vec3(.5,.8,.6));float dif=max(dot(n,l),0.),sp=pow(max(dot(n,normalize(l+v)),0.),40.);
+ vec3 tint=vLay<.5?vec3(1.,.86,.66):vLay<1.5?vec3(1.,.95,.82):vLay<2.5?vec3(.84,.92,.86):vec3(.8,.86,1.);
+ float m=smoothstep(-.5,.7,sin(vL.x*23.+vL.y*17.+vLay*2.));
+ vec3 c=gl_FrontFacing?mix(vec3(.86,.74,.55),vec3(.55,.31,.13),m)*tint:vec3(.96,.93,.87);
+ c=c*(.25+.75*dif)+vec3(1.,.92,.8)*sp*.3;
+ float hl=uHi<0.?0.:1.-smoothstep(0.,26.,abs(vL.z-uHi));c=mix(c,vec3(1.,.95,.7),hl*.85);
+ o=vec4(c*uA,uA);}`;
+const VS_BUB=`#version 300 es
+in vec4 aS;uniform mat4 uVP,uM;uniform float uTime,uPx,uCut,uLvl;out float vL;
+void main(){float t=fract(uTime*(.25+aS.w*.3)+aS.z);
+ vec3 p=vec3(aS.x+sin(t*11.+aS.z*40.)*.05,mix(.1,uLvl,t),aS.y+cos(t*9.+aS.z*23.)*.05);
+ if(p.z>uCut-.03){gl_Position=vec4(2.,2.,2.,1.);return;}
+ vL=t;gl_Position=uVP*uM*vec4(p,1.);gl_PointSize=(4.+8.*aS.w)*(.5+t)*uPx/gl_Position.w;}`;
+const FS_BUB=`#version 300 es
+precision highp float;in float vL;uniform float uA;out vec4 o;
+void main(){vec2 d=gl_PointCoord-.5;float r=length(d);if(r>.5)discard;
+ float a=((1.-smoothstep(.4,.5,r))*.3+(1.-smoothstep(0.,.14,length(d-vec2(-.13,-.15))))*.8)*uA*(1.-smoothstep(.9,1.,vL));
+ o=vec4(vec3(1.,.9,.72)*a,a);}`;
+const PG={},GM={};
+const mkProg=(vs,fs)=>{const p=gl.createProgram();[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]].forEach(([t,s])=>{const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(sh));gl.attachShader(p,sh);});
+ gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p;};
+const mk=(p,data,lay,idx)=>{const v=gl.createVertexArray();gl.bindVertexArray(v);const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+ const st=lay.reduce((a,l)=>a+l[1],0);let o=0;lay.forEach(([n,s])=>{const loc=gl.getAttribLocation(p,n);if(loc>=0){gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,s,gl.FLOAT,false,st*4,o*4);}o+=s;});
+ const m={v,n:data.length/st};if(idx){const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(idx),gl.STATIC_DRAW);m.n=idx.length;m.e=1;}
+ gl.bindVertexArray(null);return m;};
+const draw=m=>{gl.bindVertexArray(m.v);m.e?gl.drawElements(gl.TRIANGLES,m.n,gl.UNSIGNED_SHORT,0):gl.drawArrays(gl.TRIANGLES,0,m.n);};
+const us=(p,o)=>{for(const k in o){const l=gl.getUniformLocation(p,k),v=o[k];if(typeof v==="number"){k==="uK"?gl.uniform1i(l,v):gl.uniform1f(l,v);}else if(v.length===16)gl.uniformMatrix4fv(l,false,v);else gl.uniform3fv(l,v);}};
+const M4={
+ persp(f,asp,n,fa){const t=1/Math.tan(f/2),o=new Float32Array(16);o[0]=t/asp;o[5]=t;o[10]=(fa+n)/(n-fa);o[11]=-1;o[14]=2*fa*n/(n-fa);return o;},
+ look(e,c){const f=V.nm(V.sub(c,e)),r=V.nm(V.cross(f,[0,1,0])),u=V.cross(r,f),o=new Float32Array(16);
+  o[0]=r[0];o[4]=r[1];o[8]=r[2];o[12]=-V.dot(r,e);o[1]=u[0];o[5]=u[1];o[9]=u[2];o[13]=-V.dot(u,e);o[2]=-f[0];o[6]=-f[1];o[10]=-f[2];o[14]=V.dot(f,e);o[15]=1;return o;},
+ trs(t,s,ry){const c=Math.cos(ry),n=Math.sin(ry),o=new Float32Array(16);o[0]=c*s;o[2]=-n*s;o[5]=s;o[8]=n*s;o[10]=c*s;o[12]=t[0];o[13]=t[1];o[14]=t[2];o[15]=1;return o;},
+ sc(x,y,z){const o=new Float32Array(16);o[0]=x;o[5]=y;o[10]=z;o[15]=1;return o;},
+ mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}};
+/* === 蛋形网格 · 裂纹（每段带生长阈值 aT，随滚动进度逐段出现） === */
+const eggP=(th,ph)=>{const y=Math.cos(th),w=.74*(1-.17*y);return[w*Math.sin(th)*Math.cos(ph),y*1.06,w*Math.sin(th)*Math.sin(ph)];};
+const eggN=(th,ph)=>{th=clamp(th,.02,Math.PI-.02);const a=eggP(th+.001,ph),b=eggP(th-.001,ph),c=eggP(th,ph+.001),d=eggP(th,ph-.001);
+ let n=V.nm(V.cross(V.sub(a,b),V.sub(c,d)));if(V.dot(n,a)<0)n=V.sc(n,-1);return n;};
+const NT=40,NP=64,EG=[],EI=[];
+for(let i=0;i<=NT;i++)for(let j=0;j<=NP;j++){const th=i/NT*Math.PI,ph=j/NP*6.2831853;EG.push(...eggP(th,ph),...eggN(th,ph),-1);}
+for(let i=0;i<NT;i++)for(let j=0;j<NP;j++){const a=i*(NP+1)+j,b=a+NP+1;EI.push(a,b,a+1,b,b+1,a+1);}
+const CR=[],CT=[];
+function walk(th,ph,dir,n,t0,span,gen){
+ for(let i=0;i<n;i++){
+  dir+=(rnd()-.5)*1.3;const d=.06+rnd()*.03,nt=th+Math.cos(dir)*d,np=ph+Math.sin(dir)*d/Math.max(Math.sin(th),.3);
+  if(nt<.12||nt>Math.PI-.12)break;
+  const p0=eggP(th,ph),p1=eggP(nt,np),n0=eggN(th,ph),n1=eggN(nt,np),e=V.nm(V.cross(V.sub(p1,p0),n0)),w=.0085*(1-.3*gen),up=.006;
+  const q=[V.add(V.add(p0,V.sc(e,w)),V.sc(n0,up)),V.add(V.add(p0,V.sc(e,-w)),V.sc(n0,up)),V.add(V.add(p1,V.sc(e,w)),V.sc(n1,up)),V.add(V.add(p1,V.sc(e,-w)),V.sc(n1,up))];
+  const nn=[n0,n0,n1,n1],tt=t0+span*(i/n);
+  [0,1,2,2,1,3].forEach(k=>CR.push(...q[k],...nn[k],tt));CT.push(tt);
+  if(gen<2&&rnd()<.1)walk(nt,np,dir+(rnd()<.5?-1:1)*(.7+rnd()*.6),Math.floor((n-i)*.55)+4,tt,(1-tt)*.55,gen+1);
+  th=nt;ph=np;}
+}
+for(let k=0;k<7;k++)walk(.5+rnd()*2.1,rnd()*6.28,rnd()*6.28,30,.02,.8,0);
+S.crackAll=CT.length;
+/* === 480 片碎壳 · 四层（顶盖 / 上腰 / 下腰 / 底托，各层数量与速度不同） === */
+const SH=[],NS=480,LAYER_SPEED=[1.42,1.28,1.14,1];
+for(let i=0;i<NS;i++){
+ const lay=Math.floor(i/120),th=Math.acos(1-2*(i+.5)/NS),ph=i*2.399963,c=eggP(th,ph),n=eggN(th,ph);
+ const t=V.nm(V.cross(n,Math.abs(n[1])>.9?[1,0,0]:[0,1,0])),b=V.cross(n,t),a0=rnd()*6.28,aa=[a0,a0+2.1+rnd()*.5,a0+4.2+rnd()*.5],r4=[lay,rnd(),rnd(),rnd()];
+ for(let k=0;k<3;k++){const r=.12+rnd()*.09;SH.push(...c,...t,...b,Math.cos(aa[k])*r,Math.sin(aa[k])*r,i,...r4);}
+ S.layers[lay]++;}
+S.shards=SH.length/48;
+/* === 卤锅（剖切）· 卤汁 · 气泡 · 锅里的蛋 === */
+const PR=1.5,PRi=1.42,PH=1.25,PL=.86,PO=[],POI=[],BS=[],BSI=[],FC=[],FCI=[],BU=[],EGGS=[[-.7,.42,-.45],[0,.4,-.85],[.72,.44,-.4],[-.15,.42,-.2],[.4,.4,-.05]];
+const cyl=(rad,y0,y1,sgn,out,idx)=>{const k=out.length/7;for(let j=0;j<=48;j++){const a=j/48*6.2831853,x=Math.cos(a),z=Math.sin(a);out.push(x*rad,y0,z*rad,x*sgn,0,z*sgn,-1,x*rad,y1,z*rad,x*sgn,0,z*sgn,-1);}
+ for(let j=0;j<48;j++){const a=k+j*2;idx.push(a,a+1,a+2,a+2,a+1,a+3);}};
+const disc=(rad,out,idx)=>{const k=out.length/7;out.push(0,0,0,0,1,0,-1);for(let j=0;j<=48;j++){const a=j/48*6.2831853;out.push(Math.cos(a)*rad,0,Math.sin(a)*rad,0,1,0,-1);}
+ for(let j=0;j<48;j++)idx.push(k,k+1+j,k+2+j);};
+const quad=(out,idx,a,b,c,d,n)=>{const k=out.length/7;[a,b,c,d].forEach(p=>out.push(...p,...n,-1));idx.push(k,k+1,k+2,k,k+2,k+3);};
+cyl(PR,0,PH,1,PO,POI);cyl(PRi,.08,PH,-1,PO,POI);disc(PR,PO,POI);disc(PRi,PO,POI);
+{const k=PO.length/7;for(let j=0;j<=48;j++){const a=j/48*6.2831853,x=Math.cos(a),z=Math.sin(a);PO.push(x*PRi,PH,z*PRi,0,1,0,-1,x*PR,PH,z*PR,0,1,0,-1);}
+ for(let j=0;j<48;j++){const a=k+j*2;POI.push(a,a+2,a+1,a+1,a+2,a+3);}}
+for(const s of[-1,1]){const x0=s*PR,x1=s*(PR+.3),z=.13;
+ quad(PO,POI,[x0,1.08,-z],[x1,1.08,-z],[x1,1.08,z],[x0,1.08,z],[0,1,0]);quad(PO,POI,[x0,.96,-z],[x1,.96,-z],[x1,.96,z],[x0,.96,z],[0,-1,0]);
+ quad(PO,POI,[x1,.96,-z],[x1,1.08,-z],[x1,1.08,z],[x1,.96,z],[s,0,0]);quad(PO,POI,[x0,.96,z],[x1,.96,z],[x1,1.08,z],[x0,1.08,z],[0,0,1]);
+ quad(PO,POI,[x0,.96,-z],[x1,.96,-z],[x1,1.08,-z],[x0,1.08,-z],[0,0,-1]);}
+disc(PRi,BS,BSI);
+quad(FC,FCI,[-1,0,0],[1,0,0],[1,1,0],[-1,1,0],[0,0,1]);
+for(let i=0;i<160;i++){const a=rnd()*6.28,r=Math.sqrt(rnd())*1.25;BU.push(Math.cos(a)*r,Math.sin(a)*r,rnd(),rnd());}
+S.bubbles=BU.length/4;
+/* === 交互：购物袋 / 计时 / 碎壳 === */
+const PRODS={one:{n:"单枚茶叶蛋",p:1.5},six:{n:"六枚装",p:8},box:{n:"礼盒十二枚",p:15}};
+let toastT=0;
+function toast(m){const el=$("#toast");el.textContent=m;el.classList.add("on");clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove("on"),1800);}
+const recount=()=>{S.bagN=S.bag.reduce((a,x)=>a+x.q,0);S.bagSum=S.bag.reduce((a,x)=>a+x.q*x.p,0);};
+function renderBag(){
+  $("#bagList").innerHTML=S.bag.map(x=>`<li><span>${x.n} × ${x.q}</span><i>${yuan(x.q*x.p)}</i><button data-rm="${x.id}" aria-label="移除">×</button></li>`).join("")||"<li>购物袋还是空的</li>";
+  $("#bagCnt").textContent=S.bagN;$("#bagSum").textContent=yuan(S.bagSum);$("#bagN").textContent=S.bagN;
+}
+function addBag(){
+  let k=0;
+  $$(".opt").forEach(o=>{const q=+o.querySelector("output").textContent,id=o.dataset.id;if(q>0){k+=q;const it=S.bag.find(x=>x.id===id);it?it.q+=q:S.bag.push({id,n:PRODS[id].n,p:PRODS[id].p,q});}});
+  if(!k){toast("先选一个数量");return;}
+  recount();renderBag();setBag(true);toast("已加入购物袋 "+k+" 件");
+}
+const setBag=open=>{$("#bag").classList.toggle("open",open);$("#bagBtn").setAttribute("aria-expanded",open);};
+$("#addBtn").onclick=addBag;
+$("#bagBtn").onclick=()=>setBag(!$("#bag").classList.contains("open"));
+$("#bagClose").onclick=()=>setBag(false);
+$("#bagList").onclick=e=>{const id=e.target.dataset.rm;if(!id)return;S.bag=S.bag.filter(x=>x.id!==id);recount();renderBag();};
+$$(".qty button").forEach(b=>b.onclick=()=>{const o=b.parentNode.querySelector("output");o.textContent=clamp(+o.textContent+ +b.dataset.d,0,99);});
+$("#speedBtn").onclick=()=>{S.speed=S.speed===1?3600:1;$("#speedBtn").classList.toggle("on",S.speed>1);$("#speedBtn").textContent=S.speed>1?"恢复 ×1":"加速 ×3600";};
+$("#resetBtn").onclick=()=>{S.remain=28800;S.done=false;S.running=false;toast("计时已重置");};
+$("#countBtn").onclick=()=>{S.counted=0;S.counting=true;S.playE=0;S.playT=performance.now();S.playY=scrollY;toast("碎壳散开：四层各 120 片");};
+/* === HUD · 渲染 === */
+const cache={},set=(id,v)=>{v=String(v);if(cache[id]!==v){cache[id]=v;$(id).textContent=v;}};
+function hud(){
+  const i=S.sec,p=S.p[i],w=Math.round(p*100)+"%";
+  set("#hSec",SECS[i].dataset.name);set("#hP",w);set("#hAll",Math.round(S.total*100)+"%");
+  if(cache.bar!==w){cache.bar=w;$("#hBar").style.width=w;}
+  set("#rCrack",S.crack);set("#rCrackAll",S.crackAll);set("#hCrack",S.crack);
+  set("#rShard",S.shards);set("#hShard",S.shards);
+  set("#rLayers",S.layers.map((n,k)=>S.counting?Math.round(clamp(S.counted-k*120,0,n)):n).join(" / "));
+  set("#countBtn",S.counting?"数到 "+Math.floor(S.counted)+" 片…":"炸开 · 数一数");
+  set("#rBub",S.bubbles);
+  const tm=fmt(S.remain);set("#timer",tm);set("#hTime",tm);set("#rElapsed",fmt(28800-S.remain));
+  set("#hBag",S.bagN);set("#hSum",yuan(S.bagSum));
+  if(cache.sec!==i){cache.sec=i;$$(".nav a.lk").forEach(a=>a.classList.toggle("on",a.dataset.s===IDS[i]));$("#bg").style.setProperty("--bg1",BGS[i]);}
+}
+function resize(){const d=Math.min(2,devicePixelRatio||1);cv.width=Math.round(innerWidth*d);cv.height=Math.round(innerHeight*d);S.px=d*cv.height/900;}
+function render(t){
+  const asp=cv.width/cv.height,wide=asp>1.1,eye=[0,1.5,5.4],P=M4.persp(.66,asp,.1,50);
+  P[8]=wide?-.4:0;P[9]=wide?0:.34;
+  const VP=M4.mul(P,M4.look(eye,[0,0,0])),al=[S.p[1]>0?S.a[1]:1,S.a[2],S.a[3],S.a[4]],best=al.indexOf(Math.max(...al)),A=al[best],op=A.toFixed(3);
+  if(cv.style.opacity!==op)cv.style.opacity=op;
+  gl.viewport(0,0,cv.width,cv.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  if(A<.01)return;
+  const k=[1.25,.8,.95,1.25][best]*Math.min(1,asp/[.62,.9,.98,.62][best]),rot=t*.25;
+  if(best===0||best===3){
+    gl.useProgram(PG.mesh);
+    us(PG.mesh,{uVP:VP,uM:M4.trs([0,-.05,0],k,rot+(best===3?1:0)),uEye:eye,uTime:t,uA:1,uCut:9,uCrack:9,uK:best===3?5:0,uC1:[.93,.85,.7],uC2:[.6,.36,.16]});
+    draw(GM.egg);
+    if(best===0){us(PG.mesh,{uCrack:S.p[1]});draw(GM.crack);}
+  }else if(best===1){
+    gl.useProgram(PG.shard);
+    us(PG.shard,{uVP:VP,uM:M4.trs([0,-.05,0],k,rot),uEye:eye,uA:1,uE:Math.max(S.p[2],S.playE||0),uHi:S.counting?S.counted:-1});
+    draw(GM.shard);
+  }else{
+    const p=S.p[3],cut=lerp(1.62,.15,smooth(0,.35,p)),lvl=lerp(.3,PL,smooth(.2,.8,p)),w=Math.sqrt(Math.max(.01,PRi*PRi-cut*cut)),PM=M4.trs([0,-.62,0],k,Math.sin(t*.3)*.22);
+    gl.useProgram(PG.mesh);
+    us(PG.mesh,{uVP:VP,uM:PM,uEye:eye,uTime:t,uA:1,uCrack:9,uCut:cut,uK:4,uC1:[.33,.32,.33],uC2:[0,0,0]});
+    draw(GM.pot);
+    EGGS.forEach((e,i)=>{const y=lerp(1.8,e[1]+Math.sin(t*1.3+i)*.015,smooth(.12,.55,p));us(PG.mesh,{uM:M4.mul(PM,M4.trs([e[0],y,e[2]],.3,e[3]+t*.2)),uK:5});draw(GM.egg);});
+    gl.enable(gl.BLEND);gl.depthMask(false);
+    us(PG.mesh,{uM:M4.mul(PM,M4.trs([0,lvl,0],1,0)),uK:2,uA:.86,uC1:[.3,.13,.04],uC2:[.5,.24,.08]});draw(GM.brine);
+    us(PG.mesh,{uM:M4.mul(M4.mul(PM,M4.trs([0,.08,cut],1,0)),M4.sc(w,lvl-.08,1)),uK:3,uA:.8,uC1:[.26,.11,.03],uC2:[.46,.21,.07]});draw(GM.face);
+    gl.useProgram(PG.bub);us(PG.bub,{uVP:VP,uM:PM,uTime:t,uA:1,uPx:S.px,uCut:cut,uLvl:lvl});gl.bindVertexArray(GM.bub.v);gl.drawArrays(gl.POINTS,0,GM.bub.n);
+    gl.depthMask(true);gl.disable(gl.BLEND);
+  }
+}
+/* === 启动 · 帧循环 · 运行时读数 === */
+let lastNow=0;
+function frame(now){
+  const t=now/1000,real=lastNow?Math.max(0,(now-lastNow)/1000):0,dt=Math.min(.1,real);lastNow=now;S.time=t;
+  scrollState();
+  let c=0;for(const x of CT)if(x<=S.p[1])c++;S.crack=c;
+  if(S.playT){if(Math.abs(scrollY-S.playY)>6)S.playT=0;else S.playE=clamp((now-S.playT)/4000);}
+  else if(S.playE)S.playE=Math.abs(S.playE-S.p[2])<.002?0:S.playE+(S.p[2]-S.playE)*.12;
+  if(S.p[3]>.02&&!S.running&&!S.done)S.running=true;
+  if(S.running){S.remain=Math.max(0,S.remain-real*S.speed);if(S.remain<=0){S.running=false;S.done=true;toast("八小时到，出锅");}}
+  if(S.counting){S.counted=Math.min(S.shards,S.counted+dt*S.shards/3.2);if(S.counted>=S.shards)S.counting=false;}
+  hud();if(S.gl)render(t);
+  requestAnimationFrame(frame);
+}
+async function selftest(){
+  const wait=ms=>new Promise(r=>setTimeout(r,ms)),T=window.__t,out=[],go=id=>scrollTo({top:scrollY+$("#"+id).getBoundingClientRect().top+innerHeight*.2,behavior:"instant"});
+  go("crack");await wait(500);out.push({at:"crack",p:+T.progress[1].toFixed(2),crack:T.crack,total:T.crackTotal});
+  go("shatter");await wait(500);$("#countBtn").click();await wait(4600);out.push({at:"shatter",shards:T.shards,layers:T.layers,explode:+T.explode.toFixed(2)});
+  go("pot");await wait(600);const a=T.remain,at=T.timer;await wait(2500);out.push({at:"pot",before:at,after:T.timer,remainBefore:+a.toFixed(2),remainAfter:+T.remain.toFixed(2),bubbles:S.bubbles});
+  go("buy");await wait(500);$("#addBtn").click();await wait(300);const c=[T.bagCount,T.bagTotal];$("#addBtn").click();await wait(300);out.push({at:"buy",first:c,second:[T.bagCount,T.bagTotal],bag:T.bag});
+  scrollTo({top:document.documentElement.scrollHeight,behavior:"instant"});await wait(600);out.push({at:"bottom",crack:T.crack,crackTotal:T.crackTotal,progress:T.progress.map(x=>+x.toFixed(2))});
+  const pre=document.createElement("pre");pre.id="selftest";pre.textContent="SELFTEST "+JSON.stringify(out)+" gl="+T.gl+" errors="+JSON.stringify(T.errors);document.body.appendChild(pre);
+}
+window.__t={get crack(){return S.crack},get crackTotal(){return S.crackAll},get shards(){return S.shards},get layers(){return S.layers.slice()},get remain(){return S.remain},
+ get timer(){return fmt(S.remain)},get bag(){return S.bag.map(x=>({...x}))},get bagCount(){return S.bagN},get bagTotal(){return S.bagSum},get section(){return IDS[S.sec]},
+ get progress(){return S.p.slice()},get explode(){return Math.max(S.p[2],S.playE||0)},get gl(){return S.gl},get errors(){return S.errors.slice()}};
+(function boot(){
+  if(gl){try{
+    gl.enable(gl.DEPTH_TEST);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    PG.mesh=mkProg(VS_MESH,FS_MESH);PG.shard=mkProg(VS_SHARD,FS_SHARD);PG.bub=mkProg(VS_BUB,FS_BUB);
+    const L=[["aP",3],["aN",3],["aT",1]];
+    GM.egg=mk(PG.mesh,EG,L,EI);GM.crack=mk(PG.mesh,CR,L);GM.pot=mk(PG.mesh,PO,L,POI);GM.brine=mk(PG.mesh,BS,L,BSI);GM.face=mk(PG.mesh,FC,L,FCI);
+    GM.shard=mk(PG.shard,SH,[["aC",3],["aT",3],["aB",3],["aL",3],["aR",4]]);GM.bub=mk(PG.bub,BU,[["aS",4]]);
+    S.gl=true;
+  }catch(e){S.errors.push(String(e&&e.message||e));}}
+  addEventListener("resize",resize);resize();renderBag();requestAnimationFrame(frame);
+  if(location.hash.includes("selftest"))selftest();
+})();
+</script>
+</body>
+</html>
